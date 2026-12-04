@@ -1,6 +1,0 @@
-matplotlib>=3.10
-numpy>=2.4
-pandas>=3.0
-scipy>=1.17
-nidaqmx>=1.4
-mcp>=1.19

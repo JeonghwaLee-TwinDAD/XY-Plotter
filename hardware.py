@@ -13,15 +13,19 @@ DAQ channel mapping — named aliases on Dev1 (configured in NI MAX)
   Pressure — Dev1/ai2  (pressure transducer voltage → Y axis, PG/NoLoad tests)
 """
 
+import csv
+import math
 import queue
+import sys
 import threading
 import time
-from typing import Tuple
+from pathlib import Path
+from typing import List, Optional, Tuple
 import numpy as np
 import nidaqmx
 from nidaqmx.constants import AcquisitionType
 
-from config import STROKE, SUPPLY_PRESSURE, FLOW_LIMIT, SIMULATION, SIMULATE_SWEEPS
+from config import FLOW_LIMIT, SIMULATION, SIMULATE_SWEEPS, STROKE, SUPPLY_PRESSURE, TEST_SEQUENCE
 
 # ---------------------------------------------------------------------------
 # DAQ timing constants
@@ -39,8 +43,7 @@ _CH_FLOW     = 1   # "Flow"     — Dev1/ai1
 _CH_PRESSURE = 2   # "Pressure" — Dev1/ai2
 
 # ---------------------------------------------------------------------------
-# Stub sweep parameters (used only when real DAQ reads return zeros)
-# Replace with real DAQ reads in production — see the REPLACE comment below.
+# Hardware sweep & simulation playback parameters
 # ---------------------------------------------------------------------------
 _SWEEP_STEPS        = 200        # position increments per sweep pass
 _SWEEP_STEP_DELAY   = 0.010      # seconds between steps (controls sweep speed)
@@ -48,9 +51,45 @@ _LAP_PROFILE_DT     = 0.04       # position resolution for 3way/4way lap profile
                                  # (coarser than _SWEEP_STEP_DELAY so the lap
                                  # sweep — which ramps over a wider span — doesn't
                                  # generate ~6x more points/redraws than other tests)
-_SIM_PG_SLOPE       = 1300_000.0  # psi/inch  — theoretical pressure-gain slope
-_SIM_FLOW_OVERLAP   = 0.0003     # inches    — lap deadband for flow tests
-_SIM_FLOW_GAIN      = 35_000.0   # gpm/inch  — flow gain outside the lap
+_SIM_CSV_STEP_DELAY = 0.03       # seconds between replayed CSV points
+
+
+def _resolve_sim_path(rel_path: str) -> Path:
+    """Resolve a simulation CSV path for source runs and PyInstaller bundles."""
+    candidates: List[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass))
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(sys.executable).resolve().parent)
+    candidates.append(Path(__file__).resolve().parent)
+    candidates.append(Path.cwd())
+
+    for base in candidates:
+        candidate = base / rel_path
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(f"Simulation CSV not found: {rel_path}")
+
+
+def _load_sim_csv(rel_path: str) -> List[Tuple[float, float]]:
+    """Load finite (x, y) sample pairs from a simulation CSV file."""
+    path = _resolve_sim_path(rel_path)
+    samples: List[Tuple[float, float]] = []
+    with path.open(newline="", encoding="utf-8") as fh:
+        reader = csv.reader(fh)
+        next(reader, None)  # skip header
+        for row in reader:
+            if len(row) < 2:
+                continue
+            try:
+                x, y = float(row[0]), float(row[1])
+            except ValueError:
+                continue
+            if math.isnan(x) or math.isnan(y):
+                continue
+            samples.append((x, y))
+    return samples
 
 
 class HardwareInterface:
@@ -223,25 +262,43 @@ class HardwareInterface:
         mode: str,
         data_queue: queue.Queue,
         abort_event: threading.Event,
+        sim_file: Optional[str] = None,
     ) -> threading.Thread:
         """
         Perform a full stroke sweep on a background thread.
 
-        On each step the motion controller commands a target position; the
-        actual position and the appropriate sensor channel are then read back
-        via read_voltages() and pushed to data_queue as (test_id, x, y) tuples.
-
-        Args:
-            test_id:    Series ID forwarded to the plotter.
-            mode:       Test mode string — selects which sensor channel is Y.
-            data_queue: Thread-safe queue consumed by XYPlotter.
-            abort_event: Set by the plotter when the operator clicks Stop.
-
-        Returns:
-            The running background Thread (caller blocks until it is alive).
+        When SIMULATE_SWEEPS is True (or no DAQ task is connected), replays
+        (X, Y) samples from the corresponding CSV in Simulation Files/.
+        Otherwise reads live channels via read_all_channels() and pushes
+        (test_id, x, y, flow, pressure) tuples to data_queue.
         """
         def _sweep_task() -> None:
             self.set_valve_mode(mode)
+
+            if SIMULATE_SWEEPS or self.daq_task is None:
+                csv_rel = sim_file or (TEST_SEQUENCE[test_id].sim_file if test_id in TEST_SEQUENCE else None)
+                if csv_rel is None:
+                    print(f"[Hardware] No simulation CSV configured for test_id={test_id} ({mode}).")
+                    return
+                try:
+                    samples = _load_sim_csv(csv_rel)
+                except OSError as exc:
+                    print(f"[Hardware] Failed to load simulation CSV ({csv_rel}): {exc}")
+                    return
+
+                print(f"[Hardware] Replaying simulation CSV ({csv_rel}) for {mode} ({len(samples)} pts)...")
+                for x, y in samples:
+                    if abort_event.is_set():
+                        break
+                    if mode in ("PG", "NoLoad"):
+                        pressure, flow = y, 0.0
+                    else:
+                        flow, pressure = y, 0.0
+                    data_queue.put((test_id, float(x), float(y), float(flow), float(pressure)))
+                    time.sleep(_SIM_CSV_STEP_DELAY)
+                print(f"[Hardware] Sweep for {mode} complete.")
+                return
+
             print(f"[Hardware] Starting sweep for {mode}...")
 
             # Generate target profile based on test mode
@@ -261,38 +318,7 @@ class HardwareInterface:
                 # motion_controller.move_to(target_x)
                 # time.sleep(_SWEEP_STEP_DELAY)   # wait for settle
 
-                # SIMULATE_SWEEPS forces every test sweep through the
-                # software-simulated profile below, regardless of whether a
-                # live DAQ task is connected — the live task is still used
-                # for idle indicator reads between tests (see read_all_channels
-                # via XYPlotter.idle_reader). Only read real channels here
-                # when sweeps aren't simulated.
-                if not SIMULATE_SWEEPS:
-                    x, flow, pressure = self.read_all_channels()
-
-                if SIMULATE_SWEEPS or self.daq_task is None:
-                    x = target_x
-                    x_in = x / 1000.0  # Convert thou to inches for realistic simulated physics
-                    
-                    # Clean deterministic simulation profiles following realistic simulation data
-                    if mode == "NoLoad":
-                        pressure = -700.0 - 600.0 * (x_in / 0.01)**2  # Parabolic drift from 800 PSI down to 200 PSI
-                        flow = 0.0
-                    elif mode == "Leak":
-                        pressure = 0.0
-                        flow = max(0.0, 0.035 * (1.0 - abs(x_in) / 0.01))  # Leakage peak of ~0.035 GPM at null
-                    else:
-                        # Map tests to the correct physical valve quadrants:
-                        # 3way-C1, 4wayLap, PG -> Region A to B (negative slope)
-                        # 3way-C2 -> Region D to C (positive slope)
-                        slope_dir = 1.0 if mode == "3way-C2" else -1.0
-
-                        pressure = float(np.clip(slope_dir * x_in * _SIM_PG_SLOPE, -SUPPLY_PRESSURE * 0.5, SUPPLY_PRESSURE * 0.5))
-                        flow = slope_dir * np.sign(x_in) * max(0.0, abs(x_in) - _SIM_FLOW_OVERLAP) * _SIM_FLOW_GAIN
-                        flow = float(np.clip(flow, -FLOW_LIMIT, FLOW_LIMIT))
-                    
-                    time.sleep(_SWEEP_STEP_DELAY)
-
+                x, flow, pressure = self.read_all_channels()
                 if mode in ("PG", "NoLoad"):
                     y = pressure                        # ai2 — pressure transducer
                 else:

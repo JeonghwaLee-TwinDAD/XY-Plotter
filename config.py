@@ -14,7 +14,7 @@ from typing import Dict
 # Hardware / fixture constants
 # ---------------------------------------------------------------------------
 SIMULATION: bool = False            # True → no DAQ task at all (idle indicators read zeros); False → connect a live NI-DAQmx task (incl. virtual/simulated devices configured in NI MAX), used for idle indicator reads
-SIMULATE_SWEEPS: bool = True        # True → test sweeps always use software-simulated profiles, regardless of SIMULATION (live DAQ is still used for idle indicator reads between tests)
+SIMULATE_SWEEPS: bool = True        # True → test sweeps replay the CSV files in Simulation Files/, regardless of SIMULATION (live DAQ is still used for idle indicator reads between tests)
 
 SUPPLY_PRESSURE: float  = 3000.0       # psi
 STROKE: float           = 10.0         # thousandths of an inch (plot x-axis half-range)
@@ -67,15 +67,16 @@ class TestConfig:
     test_id:  int
     mode:     str
     title:    str
+    sim_file: str
 
 
 TEST_SEQUENCE: Dict[int, TestConfig] = {
-    0: TestConfig(0, "3way-C1",  "FlowGrind - 3way Lap"),
-    1: TestConfig(1, "3way-C2",  "FlowGrind - 3way Lap"),
-    2: TestConfig(2, "4wayLap",  "FlowGrind - 4way Lap"),
-    3: TestConfig(3, "NoLoad",   "FlowGrind - No Load Drift"),
-    4: TestConfig(4, "PG",       "FlowGrind - Pressure Gain"),
-    5: TestConfig(5, "Leak",     "FlowGrind - Leakage"),
+    0: TestConfig(0, "3way-C1",  "FlowGrind - 3way Lap",      "Simulation Files/3way_AB.csv"),
+    1: TestConfig(1, "3way-C2",  "FlowGrind - 3way Lap",      "Simulation Files/3way_CD.csv"),
+    2: TestConfig(2, "4wayLap",  "FlowGrind - 4way Lap",      "Simulation Files/4way_AB.csv"),
+    3: TestConfig(3, "NoLoad",   "FlowGrind - No Load Drift", "Simulation Files/NoLoad.csv"),
+    4: TestConfig(4, "PG",       "FlowGrind - Pressure Gain", "Simulation Files/PG.csv"),
+    5: TestConfig(5, "Leak",     "FlowGrind - Leakage",       "Simulation Files/Leak.csv"),
 }
 
 # Which test_ids belong to window 1 vs window 2

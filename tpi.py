@@ -15,7 +15,6 @@ public API exclusively (get_series_xy, add_overlay_series, add_annotation).
 
 from __future__ import annotations
 
-import time
 from typing import Dict, Optional
 
 import matplotlib.pyplot as plt
@@ -23,7 +22,6 @@ import numpy as np
 from matplotlib.widgets import Button
 
 import analysis as an
-import style
 from config import (
     PART_NUMBER,
     SUPPLY_PRESSURE,
@@ -33,22 +31,38 @@ from config import (
     WINDOW_2_IDS,
 )
 from datalogger import DataLogger
-from plotter import XYPlotter
+from plotter import (
+    BLUE,
+    BLUE_SOFT,
+    GREEN,
+    GREEN_SOFT,
+    GREY,
+    INK,
+    PANEL,
+    PANEL_2,
+    PURPLE,
+    PURPLE_SOFT,
+    RED,
+    RED_SOFT,
+    XYPlotter,
+    pin_axes_flush,
+    recolor_button,
+    style_button,
+)
 from hardware import HardwareInterface
 
 
 # ---------------------------------------------------------------------------
 # Custom Matplotlib Cycle Button Widget
 # ---------------------------------------------------------------------------
-# Tag colors matching the design-system TestTag.jsx mapping (ui_qt/theme.py's
-# MODE_STYLE): (ink color, soft tint background).
+# Tag colors: (ink color, soft tint background).
 _TAG_STYLE: dict[str, tuple[str, str]] = {
-    "3-Way Lap":     (style.BLUE,   style.BLUE_SOFT),
-    "All Sequence":  (style.GREY,   style.PANEL),
-    "4-Way Lap":     (style.RED,    style.RED_SOFT),
-    "No Load Drift": (style.GREY,   style.PANEL_2),
-    "Pressure Gain": (style.GREEN,  style.GREEN_SOFT),
-    "Leakage":       (style.PURPLE, style.PURPLE_SOFT),
+    "3-Way Lap":     (BLUE,   BLUE_SOFT),
+    "All Sequence":  (GREY,   PANEL),
+    "4-Way Lap":     (RED,    RED_SOFT),
+    "No Load Drift": (GREY,   PANEL_2),
+    "Pressure Gain": (GREEN,  GREEN_SOFT),
+    "Leakage":       (PURPLE, PURPLE_SOFT),
 }
 
 
@@ -62,7 +76,7 @@ class CycleButton:
         self.val = self.options[self.index]
         self.btn = Button(ax, self.val)
         self.btn.on_clicked(self._cycle)
-        style.style_button(self.btn, fill=style.PANEL, text_color=style.INK)
+        style_button(self.btn, fill=PANEL, text_color=INK)
 
         self.btn.label.set_ha("left")
         self.btn.label.set_position((0.18, 0.5))
@@ -72,8 +86,8 @@ class CycleButton:
         self._apply_tag_style()
 
     def _apply_tag_style(self) -> None:
-        ink, soft = _TAG_STYLE.get(self.val, (style.INK, style.PANEL))
-        style.recolor_button(self.btn, fill=soft, text_color=ink)
+        ink, soft = _TAG_STYLE.get(self.val, (INK, PANEL))
+        recolor_button(self.btn, fill=soft, text_color=ink)
         self.dot.set_color(ink)
 
     def _cycle(self, _event) -> None:
@@ -87,16 +101,7 @@ class CycleButton:
 class TPI:
     """Test orchestrator for the FlowGrind spool-valve test system."""
 
-    def __init__(self, embedded: bool = False) -> None:
-        """
-        Args:
-            embedded: True when hosted inside the PyQt6 Test Station window
-                      (ui_qt/main_window.py) rather than driving its own
-                      matplotlib Button/RadioButtons UI. The Qt window owns
-                      Start/Stop/test-pick controls and calls start_test()/
-                      finish_test() instead of execute().
-        """
-        self._embedded: bool = embedded
+    def __init__(self) -> None:
         self.supply_press: float = SUPPLY_PRESSURE
         self.part_number: str   = PART_NUMBER   # editable via the plotter's P/N field
         self.serial_number: str  = ""           # set by operator before postUUT()
@@ -106,13 +111,6 @@ class TPI:
 
         # Running text for the info box; accumulates across all tests
         self._result_text: str = ""
-
-        # Non-blocking (Qt) acquisition state — see start_test()/finish_test().
-        self._sweep_thread = None
-        self._pending_test_id: Optional[int] = None
-        self._pending_mode: Optional[str] = None
-        self._last_result_text: str = ""
-        self._last_passed: Optional[bool] = None
 
         self.plotter = self._make_plotter(update_interval=50)
         self.hw = HardwareInterface()
@@ -129,36 +127,28 @@ class TPI:
     # ------------------------------------------------------------------
 
     def _make_plotter(self, update_interval: int) -> XYPlotter:
-        p = XYPlotter(update_interval=update_interval, embedded=self._embedded)
+        p = XYPlotter(update_interval=update_interval)
         p.set_window_title(f"FlowGrind | Test Stand: {TEST_STAND_NUMBER}")
         p.set_part_info(self.part_number, self.serial_number)
         p.on_part_number_change = self._on_part_number_change
         p.part_text.set_text(self._result_text)
 
-        if self._embedded:
-            # The Qt MainWindow owns Start/Stop, the test-sequence picker,
-            # and the window close/key handlers — nothing further to wire up.
-            self._test_selector = None
-            return p
-
         p.btn_run.on_clicked(self._on_restart)
         p.fig.canvas.mpl_connect("close_event", self._on_window_close)
         p.fig.canvas.mpl_connect("key_press_event", self._on_key)
 
-        # Adjust top margin to make room above the plot.
-        p.fig.subplots_adjust(top=0.9)
         # Align both buttons with the graph outline — right edge flush with
         # the axes' right spine, bottom edge a fixed gap above its top spine —
         # recomputed from the axes' own (fraction-based) position on every
         # resize, so the alignment holds at any window size. Same height as
         # the Spool Pos./Zero/P-N row so everything reads as one toolbar strip.
-        style.pin_axes_flush(p.fig, p.btn_run.ax, width_px=90, height_px=34,
-                              above=p.ax, gap_top_px=8)
+        pin_axes_flush(p.fig, p.btn_run.ax, width_px=90, height_px=34,
+                       above=p.ax, gap_top_px=8)
 
         ax_cycle_btn = p.fig.add_axes([0.60, 0.86, 0.18, 0.05])
-        style.pin_axes_flush(p.fig, ax_cycle_btn, width_px=180, height_px=34,
-                              right_of=p.btn_run.ax, gap_right_px=8,
-                              above=p.ax, gap_top_px=8)
+        pin_axes_flush(p.fig, ax_cycle_btn, width_px=180, height_px=34,
+                       right_of=p.btn_run.ax, gap_right_px=8,
+                       above=p.ax, gap_top_px=8)
 
         self._test_selector = CycleButton(
             ax_cycle_btn,
@@ -251,48 +241,6 @@ class TPI:
         finally:
             self._is_executing = False
 
-    # ------------------------------------------------------------------
-    # Non-blocking acquisition (Qt host) — start_test() / is_test_acquiring()
-    # / finish_test() replace execute()'s plt.pause()-driven busy-wait so the
-    # PyQt6 Test Station can poll on its own QTimer instead of pumping
-    # matplotlib's event loop from a background thread.
-    # ------------------------------------------------------------------
-
-    def start_test(self, test_id: int) -> None:
-        """Begin acquisition for *test_id*; non-blocking. Poll with
-        is_test_acquiring() and collect results with finish_test()."""
-        cfg = TEST_SEQUENCE[test_id]
-        title = f"{cfg.title} | Test Stand: {TEST_STAND_NUMBER}"
-        self.plotter.set_window_title(title)
-        if not self.plotter.is_running:
-            self.plotter.start()
-        self._pending_test_id = test_id
-        self._pending_mode = cfg.mode
-        self._sweep_thread = self.hw.sweep_spool(
-            test_id, cfg.mode, self.plotter.data_queue, self.plotter.abort_event,
-        )
-
-    def is_test_acquiring(self) -> bool:
-        """True while the test started by start_test() is still producing data."""
-        if self._sweep_thread is None:
-            return False
-        return self._sweep_thread.is_alive() or not self.plotter.data_queue.empty()
-
-    def finish_test(self) -> tuple[str, Optional[bool]]:
-        """
-        Call once is_test_acquiring() returns False. Runs analysis/annotation
-        for the test started by start_test() and returns (result_text, passed).
-        passed is None for tests with no single pass/fail judgement (3-way laps).
-        """
-        test_id, mode = self._pending_test_id, self._pending_mode
-        self._sweep_thread = None
-        self._pending_test_id = None
-        self._pending_mode = None
-        if test_id is None or not self.plotter.is_running:
-            return "", None
-        self._analyse_and_annotate(test_id, mode)
-        return self._last_result_text, self._last_passed
-
     def postUUT(self) -> None:
         """Post-test teardown: save data, prompt operator, release fixture."""
         DataLogger().save(
@@ -327,10 +275,8 @@ class TPI:
 
     def _analyse_and_annotate(self, test_id: int, mode: str) -> None:
         """Run the correct analysis for *mode* and push results to the plotter."""
-        self._last_passed = None
         data_xy = self.plotter.get_series_xy(test_id)
         if data_xy is None:
-            self._last_result_text = ""
             return
 
         result_text = ""
@@ -347,7 +293,6 @@ class TPI:
         elif mode == "Leak":
             result_text = self._handle_leakage(test_id, data_xy)
 
-        self._last_result_text = result_text
         self._append_result_text(result_text, mode)
 
     # ------------------------------------------------------------------
@@ -358,8 +303,8 @@ class TPI:
         result = an.analyse_lap(data_xy)
 
         for direction, reg, color, marker in (
-            ("up",   result.up,   style.BLUE, "o"),
-            ("down", result.down, style.RED,  "s"),
+            ("up",   result.up,   BLUE, "o"),
+            ("down", result.down, RED,  "s"),
         ):
             if reg is None:
                 continue
@@ -382,7 +327,7 @@ class TPI:
             x_int  = reg.x_intercept_raw
             x_vals = np.array([min(pts[:, 0].min(), x_int), max(pts[:, 0].max(), x_int)])
             y_vals = m * x_vals + b
-            fit_line, = ax.plot(x_vals, y_vals, color=style.INK, linestyle="--")
+            fit_line, = ax.plot(x_vals, y_vals, color=INK, linestyle="--")
             self.plotter.add_overlay_series(
                 f"fit_{direction}_{test_id}",
                 x_vals.tolist(), y_vals.tolist(), fit_line,
@@ -407,12 +352,11 @@ class TPI:
         elif mode == "4wayLap":
             if {"2_up", "2_down"}.issubset(self._x_intercepts):
                 summary = an.summarise_4way(self._x_intercepts)
-                self._last_passed = summary.passed
                 ann = self.plotter.flow_ax.annotate(
                     f"4Way Lap Distance: {summary.distance:.3g} in",
                     xy=(summary.mid_x_raw, 0), xytext=(-90, 85),
-                    textcoords="offset points", ha="right", va="bottom", color=style.INK,
-                    arrowprops=dict(arrowstyle="->", color=style.INK),
+                    textcoords="offset points", ha="right", va="bottom", color=INK,
+                    arrowprops=dict(arrowstyle="->", color=INK),
                 )
                 self._annotate(ann, test_id)
                 return summary.summary_text
@@ -421,13 +365,12 @@ class TPI:
 
     def _handle_no_load(self, test_id: int, data_xy: np.ndarray) -> str:
         r = an.analyse_no_load(data_xy, self.supply_press)
-        self._last_passed = r.passed
 
         for label, x, y, color, dx, dy in (
             (f"Max. No Load Drift: {int(r.max_pressure)} psi, {'PASS' if r.max_passed else 'FAIL'}",
-             r.x_max, r.max_pressure - self.supply_press * 0.5, style.RED, -70, -60),
+             r.x_max, r.max_pressure - self.supply_press * 0.5, RED, -70, -60),
             (f"Min. No Load Drift: {int(r.min_pressure)} psi, {'PASS' if r.min_passed else 'FAIL'}",
-             r.x_min, r.min_pressure - self.supply_press * 0.5, style.BLUE, -80, -20),
+             r.x_min, r.min_pressure - self.supply_press * 0.5, BLUE, -80, -20),
         ):
             ha = "left" if dx > 0 else "right"
 
@@ -443,11 +386,10 @@ class TPI:
 
     def _handle_pressure_gain(self, test_id: int, data_xy: np.ndarray) -> str:
         r = an.analyse_pressure_gain(data_xy, self.supply_press)
-        self._last_passed = r.passed
 
         pg_line, = self.plotter.ax.plot(
             [r.x_raw_lo, r.x_raw_hi], [r.y_lo, r.y_hi],
-            color=style.GREEN, linestyle="-", linewidth=3,
+            color=GREEN, linestyle="-", linewidth=3,
         )
         self.plotter.add_overlay_series(
             f"pg_slope_{test_id}",
@@ -459,8 +401,8 @@ class TPI:
         ann = self.plotter.ax.annotate(
             f"PG Slope: {abs(r.slope_psi_per_thou):.2g} psi/thou",
             xy=(r.mid_x_raw, r.mid_y), xytext=(-65, -55),
-            textcoords="offset points", ha="right", va="top", color=style.GREEN,
-            arrowprops=dict(arrowstyle="->", color=style.GREEN),
+            textcoords="offset points", ha="right", va="top", color=GREEN,
+            arrowprops=dict(arrowstyle="->", color=GREEN),
         )
         self._annotate(ann, test_id)
 
@@ -468,13 +410,12 @@ class TPI:
 
     def _handle_leakage(self, test_id: int, data_xy: np.ndarray) -> str:
         r = an.analyse_leakage(data_xy)
-        self._last_passed = r.passed
 
         ann = self.plotter.flow_ax.annotate(
             f"Max Leakage: {r.max_leak:g} gpm",
             xy=(r.x_peak, r.y_peak), xytext=(60, 20),
-            textcoords="offset points", ha="left", va="bottom", color=style.PURPLE,
-            arrowprops=dict(arrowstyle="->", color=style.PURPLE),
+            textcoords="offset points", ha="left", va="bottom", color=PURPLE,
+            arrowprops=dict(arrowstyle="->", color=PURPLE),
         )
         self._annotate(ann, test_id)
 

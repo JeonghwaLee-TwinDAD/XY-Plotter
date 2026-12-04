@@ -10,8 +10,8 @@ straightforward to unit-test in isolation.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Dict, Optional, Tuple
+from dataclasses import dataclass
+from typing import Dict, Optional
 
 import numpy as np
 from matplotlib.path import Path
@@ -208,7 +208,6 @@ def analyse_no_load(data_xy: np.ndarray, supply_pressure: float = SUPPLY_PRESSUR
     max_passed = max_psi <= NO_LOAD_DRIFT_MAX
     min_passed = min_psi >= NO_LOAD_DRIFT_MIN
 
-    result_str = "PASS" if (max_passed and min_passed) else "FAIL"
     text = (
         f"Max. No Load: {int(max_psi)} psi, {'PASS' if max_passed else 'FAIL'}\n"
         f"Min. No Load: {int(min_psi)} psi, {'PASS' if min_passed else 'FAIL'}"
@@ -256,6 +255,8 @@ def analyse_pressure_gain(
     # Remove duplicate Y values to prevent interp1d ValueError
     y_s, unique_idx = np.unique(y_s, return_index=True)
     x_s = x_s[unique_idx]
+    if len(y_s) < 2:
+        return PressureGainResult(summary_text="PG Slope: FAIL (Not enough unique data)", passed=False)
 
     x_s_scaled  = x_s * PRESSURE_GAIN_X_SCALE
 
