@@ -1,18 +1,27 @@
 """
 plotter.py
 ----------
-XYPlotter — a reusable, thread-safe live XY plotting widget built on
+XYPlotter — a reusable, thread-safe live XY plotting window built on
 matplotlib FuncAnimation.
 
-Design pattern (mirrors LabVIEW QMH + Producer/Consumer):
-  • _event_loop thread  → Producer.  Handles discrete UI commands via
-    event_queue; performs cyclic data polling on queue.Empty timeout
-    (equivalent to a LabVIEW Event Structure Timeout case).
-  • update_plot()       → Consumer.  Called by FuncAnimation on the GUI
-    thread; drains data_queue and repaints the canvas without blocking.
+Threading model (mirrors a LabVIEW QMH + Producer/Consumer):
+  • Producer  — any thread (e.g. HardwareInterface.sweep_spool) pushes
+    (series_id, x, y, flow, pressure) tuples onto ``data_queue``.
+  • Consumer  — ``_update_plot`` runs on the GUI thread every animation
+    frame: it drains ``data_queue``, redraws the series and live readouts,
+    and polls ``idle_reader`` while no sweep is running.
+  • Command loop — a daemon thread services ``event_queue`` like a QMH
+    message handler ("START" drops stale samples, "EXIT" ends the loop).
 
-This class knows nothing about valve modes, pass/fail criteria, or part
+This module knows nothing about valve modes, pass/fail criteria, or part
 numbers.  All test-specific logic lives in TPI (tpi.py).
+
+Module layout:
+  1. Theme palette and global rcParams
+  2. Widget styling (buttons, indicator cards)
+  3. Pixel-pinned layout (widgets keep a fixed pixel size across resizes)
+  4. Tk toolbar add-ons (status lamp, timing label, live readout)
+  5. XYPlotter
 """
 
 from __future__ import annotations
@@ -20,7 +29,7 @@ from __future__ import annotations
 import queue
 import threading
 import time
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Protocol, Sequence, Tuple
 
 import matplotlib as mpl
 import matplotlib.pyplot as plt
@@ -32,14 +41,15 @@ from matplotlib.widgets import Button, TextBox
 
 from config import FLOW_LIMIT, STROKE, SUPPLY_PRESSURE
 
-# ---------------------------------------------------------------------------
-# Theme palette & styling helpers
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# 1. Theme palette
+# ===========================================================================
 PANEL       = "#F1F4F7"   # window / figure background (design-system --c-panel)
 PLOT_BG     = "#FFFFFF"   # graph background (design-system --c-surface)
 INK         = "#0F1620"   # plot border, axis lines, primary text (--c-ink)
 GREY        = "#5A6776"   # secondary / disabled text, quadrant labels (--c-ink-3)
 GRID        = "#D7DDE3"   # gridlines, reference lines (--c-grid)
+WHITE       = "#FFFFFF"   # text on filled (green/red) buttons
 
 GREEN       = "#1C8B53"   # Pressure Gain / PASS (--c-gain)
 GREEN_SOFT  = "#E2F1E9"
@@ -80,15 +90,21 @@ def _apply_theme() -> None:
 _apply_theme()
 
 
-def style_button(btn: Button, fill: str, text_color: str = INK,
-                 bold: bool = True, fontsize: float = 11) -> None:
-    """Give a matplotlib Button a flat, rectangular fill (no border)."""
-    ax = btn.ax
+# ===========================================================================
+# 2. Widget styling
+# ===========================================================================
+def _hide_frame(ax: Axes) -> None:
+    """Remove an Axes' border: no patch edge and no spines."""
     ax.patch.set_edgecolor("none")
     ax.patch.set_linewidth(0)
     for spine in ax.spines.values():
         spine.set_visible(False)
 
+
+def style_button(btn: Button, fill: str, text_color: str = INK,
+                 bold: bool = True, fontsize: float = 11) -> None:
+    """Give a matplotlib Button a flat, rectangular fill (no border)."""
+    _hide_frame(btn.ax)
     recolor_button(btn, fill, text_color)
     btn.label.set_fontsize(fontsize)
     btn.label.set_fontweight("bold" if bold else "normal")
@@ -102,7 +118,7 @@ def recolor_button(btn: Button, fill: str, text_color: str = INK) -> None:
     btn.label.set_color(text_color)
 
 
-def _draw_indicator_card(fig, rect: list[float], label: str, unit: str,
+def _draw_indicator_card(fig: Figure, rect: Sequence[float], label: str, unit: str,
                          value_color: str = INK):
     """
     Create a dedicated Axes styled as an indicator card (caption + big
@@ -114,9 +130,7 @@ def _draw_indicator_card(fig, rect: list[float], label: str, unit: str,
     card_ax = fig.add_axes(rect)
     card_ax.set_xticks([])
     card_ax.set_yticks([])
-    for spine in card_ax.spines.values():
-        spine.set_visible(False)
-
+    _hide_frame(card_ax)
     card_ax.patch.set_facecolor(PLOT_BG)
     card_ax.patch.set_edgecolor(GRID)
     card_ax.patch.set_linewidth(1)
@@ -124,65 +138,102 @@ def _draw_indicator_card(fig, rect: list[float], label: str, unit: str,
     pad = 0.06
     card_ax.text(pad, 0.74, label.upper(), transform=card_ax.transAxes,
                  fontsize=6.5, color=GREY, fontweight="bold", ha="left", va="center")
-
     value_text = card_ax.text(pad, 0.32, "--", transform=card_ax.transAxes,
                               fontsize=13, color=value_color, fontweight="bold", ha="left", va="center")
-
     card_ax.text(1 - pad, 0.32, unit, transform=card_ax.transAxes,
                  fontsize=7.5, color=GREY, ha="right", va="center")
-
     return card_ax, value_text
 
 
-def _pin_axes(fig, ax, compute_position) -> None:
-    """Register *compute_position(w_px, h_px) -> [x0, y0, w, h]* (figure
-    fraction) to reposition *ax* on every resize, and apply it immediately."""
-    entries = getattr(fig, "_pinned_axes", None)
+# ===========================================================================
+# 3. Pixel-pinned layout
+# ===========================================================================
+# matplotlib positions widgets in figure fractions, so a button grows and
+# drifts when the window is resized.  A "pin" stores a rule that recomputes
+# an artist's figure-fraction position from the current window size in
+# pixels; every pinned artist is re-placed on each resize_event.  Axes and
+# Text both expose set_position(), so one registry serves both.
+_PositionRule = Callable[[float, float], Sequence[float]]   # (w_px, h_px) -> position
+
+
+def _pin(fig: Figure, artist, rule: _PositionRule) -> None:
+    """Keep *artist* (an Axes or Text) at ``rule(w_px, h_px)`` on every
+    resize, and apply it now.  Re-pinning an artist replaces its old rule
+    in place, so earlier-pinned artists are still placed first."""
+    entries = getattr(fig, "_pinned_artists", None)
     if entries is None:
-        entries = fig._pinned_axes = []
+        entries = fig._pinned_artists = []
         fig.canvas.mpl_connect("resize_event", lambda _evt: _reposition_pinned(fig))
 
-    for i, (existing_ax, _fn) in enumerate(entries):
-        if existing_ax is ax:
-            entries[i] = (ax, compute_position)
+    for i, (existing, _rule) in enumerate(entries):
+        if existing is artist:
+            entries[i] = (artist, rule)
             break
     else:
-        entries.append((ax, compute_position))
+        entries.append((artist, rule))
 
     _reposition_pinned(fig)
 
 
-def _pin_axes_top_right(fig, ax, *, width_px: float, height_px: float,
+def _reposition_pinned(fig: Figure) -> None:
+    w_px, h_px = fig.get_size_inches() * fig.dpi
+    if w_px <= 0 or h_px <= 0:
+        return
+    for artist, rule in fig._pinned_artists:
+        # One bad/stale entry must not stop the rest from repositioning, nor
+        # raise out of the resize_event callback.
+        try:
+            artist.set_position(rule(w_px, h_px))
+        except Exception as exc:
+            print(f"[Plotter] pinned reposition failed for {artist!r}: {exc}")
+
+
+def _above_left(ref_ax: Axes, x_offset_px: float, gap_px: float,
+                w_px: float, h_px: float) -> Tuple[float, float]:
+    """Figure-fraction point *x_offset_px* right of *ref_ax*'s left edge and
+    *gap_px* above its top edge."""
+    ref_bbox = ref_ax.get_position()
+    return ref_bbox.x0 + x_offset_px / w_px, ref_bbox.y1 + gap_px / h_px
+
+
+def _pin_axes_top_right(fig: Figure, ax: Axes, *, width_px: float, height_px: float,
                         right_px: float, top_px: float) -> None:
     """Anchor *ax* to a fixed pixel box measured from the top-right corner of *fig*."""
-    def compute_position(w_px, h_px):
+    def rule(w_px, h_px):
         x0 = 1.0 - (right_px + width_px) / w_px
         y0 = 1.0 - (top_px + height_px) / h_px
         return [x0, y0, width_px / w_px, height_px / h_px]
 
-    _pin_axes(fig, ax, compute_position)
+    _pin(fig, ax, rule)
 
 
-def _pin_axes_above_left(fig, ax, ref_ax, *, width_px: float, height_px: float,
-                         x_offset_px: float = 0.0, gap_px: float) -> None:
+def _pin_axes_above_left(fig: Figure, ax: Axes, ref_ax: Axes, *, width_px: float,
+                         height_px: float, x_offset_px: float = 0.0, gap_px: float) -> None:
     """Anchor *ax* to a fixed pixel size above *ref_ax*'s top-left corner."""
-    def compute_position(w_px, h_px):
-        ref_bbox = ref_ax.get_position()
-        y0 = ref_bbox.y1 + gap_px / h_px
-        x0 = ref_bbox.x0 + x_offset_px / w_px
+    def rule(w_px, h_px):
+        x0, y0 = _above_left(ref_ax, x_offset_px, gap_px, w_px, h_px)
         return [x0, y0, width_px / w_px, height_px / h_px]
 
-    _pin_axes(fig, ax, compute_position)
+    _pin(fig, ax, rule)
 
 
-def pin_axes_flush(fig, ax, *, width_px: float, height_px: float,
-                   right_of: object = None, gap_right_px: float = 0.0,
-                   above: object, gap_top_px: float = 0.0) -> None:
+def _pin_text_above_left(fig: Figure, text_artist, ref_ax: Axes, *,
+                         x_offset_px: float, gap_px: float) -> None:
+    """Anchor *text_artist* x_offset_px right of *ref_ax*'s left edge, gap_px above its top edge."""
+    _pin(fig, text_artist,
+         lambda w_px, h_px: _above_left(ref_ax, x_offset_px, gap_px, w_px, h_px))
+
+
+def pin_axes_flush(fig: Figure, ax: Axes, *, width_px: float, height_px: float,
+                   right_of: Optional[Axes] = None, gap_right_px: float = 0.0,
+                   above: Axes, gap_top_px: float = 0.0) -> None:
     """
     Anchor *ax* to a fixed pixel size, flush against other (fraction-based)
-    axes so the alignment holds at any window size.
+    axes so the alignment holds at any window size: its bottom edge sits
+    *gap_top_px* above *above*'s top edge, and its right edge is either
+    *gap_right_px* left of *right_of* or flush with *above*'s right edge.
     """
-    def compute_position(w_px, h_px):
+    def rule(w_px, h_px):
         above_bbox = above.get_position()
         if right_of is not None:
             x1 = right_of.get_position().x0 - gap_right_px / w_px
@@ -192,69 +243,23 @@ def pin_axes_flush(fig, ax, *, width_px: float, height_px: float,
         y0 = above_bbox.y1 + gap_top_px / h_px
         return [x0, y0, width_px / w_px, height_px / h_px]
 
-    _pin_axes(fig, ax, compute_position)
+    _pin(fig, ax, rule)
 
 
-def _reposition_pinned(fig) -> None:
-    w_px, h_px = fig.get_size_inches() * fig.dpi
-    if w_px <= 0 or h_px <= 0:
-        return
-    for ax, compute_position in fig._pinned_axes:
-        # One bad/stale entry must not stop the rest from repositioning, nor
-        # raise out of the resize_event callback.
-        try:
-            ax.set_position(compute_position(w_px, h_px))
-        except Exception as exc:
-            print(f"[Plotter] pin_axes reposition failed for {ax!r}: {exc}")
-
-
-def _pin_text(fig, text_artist, compute_xy) -> None:
-    """Register *compute_xy(w_px, h_px) -> (x, y)* (figure fraction) to
-    reposition *text_artist* on every resize, and apply it immediately."""
-    entries = getattr(fig, "_pinned_texts", None)
-    if entries is None:
-        entries = fig._pinned_texts = []
-        fig.canvas.mpl_connect("resize_event", lambda _evt: _reposition_pinned_texts(fig))
-
-    for i, (existing, _fn) in enumerate(entries):
-        if existing is text_artist:
-            entries[i] = (text_artist, compute_xy)
-            break
-    else:
-        entries.append((text_artist, compute_xy))
-
-    _reposition_pinned_texts(fig)
-
-
-def _pin_text_above_left(fig, text_artist, ref_ax, *, x_offset_px: float, gap_px: float) -> None:
-    """Anchor *text_artist* x_offset_px right of *ref_ax*'s left edge, gap_px above its top edge."""
-    def compute_xy(w_px, h_px):
-        ref_bbox = ref_ax.get_position()
-        y = ref_bbox.y1 + gap_px / h_px
-        x = ref_bbox.x0 + x_offset_px / w_px
-        return (x, y)
-
-    _pin_text(fig, text_artist, compute_xy)
-
-
-def _reposition_pinned_texts(fig) -> None:
-    w_px, h_px = fig.get_size_inches() * fig.dpi
-    if w_px <= 0 or h_px <= 0:
-        return
-    for text_artist, compute_xy in fig._pinned_texts:
-        try:
-            text_artist.set_position(compute_xy(w_px, h_px))
-        except Exception as exc:
-            print(f"[Plotter] pin_text reposition failed for {text_artist!r}: {exc}")
-
-
-def _style_toolbar(fig) -> None:
-    """Recolor the TkAgg navigation toolbar to match the theme."""
+# ===========================================================================
+# 4. Tk toolbar add-ons (TkAgg backend only)
+# ===========================================================================
+def _tk_toolbar(fig: Figure):
+    """Return the figure's Tk navigation toolbar, or None on other backends."""
     toolbar = getattr(getattr(fig.canvas, "manager", None), "toolbar", None)
     if toolbar is None or not hasattr(toolbar, "winfo_children"):
-        return
+        return None
+    return toolbar
 
-    def _recolor(widget) -> None:
+
+def _style_toolbar(toolbar) -> None:
+    """Recolor the Tk navigation toolbar (and all its children) to match the theme."""
+    def recolor(widget) -> None:
         for option in ("background", "highlightbackground", "activebackground"):
             try:
                 widget.configure({option: PANEL})
@@ -265,17 +270,14 @@ def _style_toolbar(fig) -> None:
         except Exception:
             pass
         for child in widget.winfo_children():
-            _recolor(child)
+            recolor(child)
 
-    _recolor(toolbar)
+    recolor(toolbar)
 
 
-def _add_status_lamp(fig, states: dict[str, str], initial: str):
-    """Add a dynamic panel status lamp to the TkAgg navigation toolbar."""
-    toolbar = getattr(getattr(fig.canvas, "manager", None), "toolbar", None)
-    if toolbar is None or not hasattr(toolbar, "winfo_children"):
-        return None, (lambda _name: None)
-
+def _add_status_lamp(toolbar, colors: Dict[str, str], initial: str) -> Callable[[str], None]:
+    """Pack a "● STATUS" lamp at the toolbar's right edge.
+    Returns set_status(name); unknown names show in GREY."""
     import tkinter as tk
 
     frame = tk.Frame(toolbar, background=PANEL)
@@ -287,72 +289,76 @@ def _add_status_lamp(fig, states: dict[str, str], initial: str):
     text.grid(row=0, column=1, sticky="w")
 
     def set_status(name: str) -> None:
-        color = states.get(name, GREY)
+        color = colors.get(name, GREY)
         dot.configure(foreground=color)
         text.configure(text=name.upper(), foreground=color)
 
     set_status(initial)
-
-    frame._next_extra_col = 2
-    return frame, set_status
+    return set_status
 
 
-def _add_toolbar_center_frame(fig):
-    """Create a Frame on the right side of the TkAgg navigation toolbar."""
-    toolbar = getattr(getattr(fig.canvas, "manager", None), "toolbar", None)
-    if toolbar is None or not hasattr(toolbar, "winfo_children"):
-        return None
-
+def _add_toolbar_label(toolbar, color: str = INK):
+    """Pack a plain text Label on the toolbar's right side (left of anything
+    packed there before it). Returns the Tk Label."""
     import tkinter as tk
 
     frame = tk.Frame(toolbar, background=PANEL)
     frame.pack(side=tk.RIGHT, padx=(0, 4))
-    frame._next_extra_col = 0
-    return frame
-
-
-def _add_toolbar_label(frame, *, bold: bool = False, color: str = INK):
-    """Add a plain text Label to *frame*."""
-    import tkinter as tk
-
-    col = getattr(frame, "_next_extra_col", 0)
-    frame._next_extra_col = col + 1
-
-    weight = "bold" if bold else "normal"
-    label = tk.Label(frame, text="", font=("TkDefaultFont", 9, weight),
+    label = tk.Label(frame, text="", font=("TkDefaultFont", 9, "normal"),
                      foreground=color, background=PANEL)
-    label.grid(row=0, column=col, padx=(0 if col == 0 else 28, 0), sticky="w")
+    label.grid(row=0, column=0, padx=(0, 0), sticky="w")
     return label
 
 
-def _add_toolbar_combo_readout(fig, color: str = INK):
-    """Add a single bold combined Pressure/Flow readout centered in the TkAgg toolbar."""
-    toolbar = getattr(getattr(fig.canvas, "manager", None), "toolbar", None)
-    if toolbar is None or not hasattr(toolbar, "winfo_children"):
-        return None
-
+def _add_toolbar_combo_readout(toolbar, color: str = INK):
+    """Place a single bold readout label at the center of the toolbar. Returns the Tk Label."""
     import tkinter as tk
 
     frame = tk.Frame(toolbar, background=PANEL)
     frame.place(relx=0.5, rely=0.5, anchor="center")
-
     label = tk.Label(frame, text="--", font=("TkDefaultFont", 13, "bold"),
                      foreground=color, background=PANEL)
     label.pack()
     return label
 
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
+
+# ===========================================================================
+# 5. XYPlotter
+# ===========================================================================
 # Series IDs routed to the primary (pressure) axis rather than the flow axis.
 # Override by passing pressure_series_ids to XYPlotter.__init__().
 _DEFAULT_PRESSURE_IDS: frozenset = frozenset({3, 4})
 
-# ---------------------------------------------------------------------------
-# Internal type aliases
-# ---------------------------------------------------------------------------
+_WINDOW_TITLE = "FlowGrind - XY Plotter"
+
+# Status lamp states (see XYPlotter.set_daq_status).
+_LAMP_COLORS: Dict[str, str] = {
+    "Acquiring":  BLUE,
+    "DAQ Ready":  GREEN,
+    "Out of Tol": AMBER,
+    "Standby":    GREY,
+}
+
+# Live indicators: (key, caption, unit, value color).  With a Tk toolbar only
+# the first (Spool Pos.) is a card; Pressure/Flow share one toolbar readout.
+_INDICATORS: Tuple[Tuple[str, str, str, str], ...] = (
+    ("spool",    "Spool Pos.", "in",  INK),
+    ("pressure", "Pressure",   "psi", RED),
+    ("flow",     "Flow",       "gpm", BLUE),
+)
+
+# Widget row above the graph, in pixels.
+_ROW_GAP_PX   = 8      # gap between the graph's top edge and the widget row
+_CARD_W_PX    = 160
+_CARD_H_PX    = 34
+_CARD_GAP_PX  = 10     # horizontal gap between cards
+
 SeriesKey = int | str          # raw int for live data; str for overlay artists
 DataPoint = Tuple[SeriesKey, float, float, float, float]   # id, x, y, flow, pressure
+
+
+class _SettableText(Protocol):
+    def set_text(self, s: str) -> None: ...
 
 
 class _TkLabelText:
@@ -374,11 +380,26 @@ class _SafeTextBox(TextBox):
         self.stop_typing()
 
 
+def _empty_series() -> Dict[str, list]:
+    return {"X": [], "Y": []}
+
+
+def _keep_header(text: str) -> str:
+    """Return *text* up to and including its "Supply Press:" line (all of it
+    when there is none), newline-terminated."""
+    kept: List[str] = []
+    for line in text.split("\n"):
+        kept.append(line)
+        if "Supply Press:" in line:
+            break
+    return "\n".join(kept) + "\n"
+
+
 class XYPlotter:
-    """Live XY plotter with a QMH-style background event/poll loop."""
+    """Live XY plotter with a QMH-style background command loop."""
 
     # ------------------------------------------------------------------
-    # Construction / layout
+    # Construction
     # ------------------------------------------------------------------
 
     def __init__(
@@ -396,75 +417,108 @@ class XYPlotter:
         self._interval = update_interval
         self._pressure_ids = pressure_series_ids
 
-        self._build_figure()
-        self._build_layout()
         self._init_state()
+        self._build_figure()
+        self._build_axes()
+        self._build_header()
+        self._build_indicators()
+        self._build_run_button()
         self._start_background_thread()
         self._start_animation()
 
+    def _init_state(self) -> None:
+        """Data stores, queues, thread events, and host-provided callbacks."""
+        # series_data: persistent store for every plotted series
+        self.series_data: Dict[SeriesKey, Dict[str, list]] = {}
+        # lines: matplotlib artists keyed by series_id (live lines + overlays)
+        self.lines: Dict[SeriesKey, plt.Line2D] = {}
+        # dynamic_annotations: post-sweep artist list (cleared on reset)
+        self.dynamic_annotations: List[plt.Annotation] = []
+
+        self.is_running: bool = False
+        self._last_frame_time: float = time.time()
+        self._base_window_title: str = _WINDOW_TITLE
+        self._last_timestamp: str = ""
+
+        # Host hooks (all optional; set by e.g. TPI):
+        # idle_reader() -> (x, flow, pressure) is polled every frame while no
+        # sweep is running, so the indicators show live sensor values between
+        # tests instead of "--".
+        self.idle_reader: Optional[Callable[[], Tuple[float, float, float]]] = None
+        # is_channels_ready() -> bool drives the lamp's "DAQ Ready" vs.
+        # "Out of Tol" state while idle.
+        self.is_channels_ready: Optional[Callable[[], bool]] = None
+        # on_part_number_change(pn) fires when the operator edits P/N + Enter.
+        self.on_part_number_change: Optional[Callable[[str], None]] = None
+
+        # Thread-safe queues
+        self.data_queue:  queue.Queue[DataPoint] = queue.Queue()
+        self.event_queue: queue.Queue[dict]      = queue.Queue()
+
+        # Thread lifecycle
+        self._stop_event = threading.Event()
+        self.abort_event = threading.Event()
+
     def _build_figure(self) -> None:
+        """Figure, primary axes, window title, toolbar styling/lamp, canvas events."""
         self.fig: Figure
         self.ax:  Axes
         self.fig, self.ax = plt.subplots(figsize=(10, 5), dpi=100)
-
-        plt.subplots_adjust(top=0.9, bottom=0.1, left=0.1, right=0.92)
+        self.fig.subplots_adjust(top=0.9, bottom=0.1, left=0.1, right=0.92)
         self.ax.grid(False)
+        if self.fig.canvas.manager is not None:
+            self.fig.canvas.manager.set_window_title(self._base_window_title)
 
-        _style_toolbar(self.fig)
-        self._lamps_frame, self._set_daq_status = _add_status_lamp(
-            self.fig,
-            {
-                "Acquiring":  BLUE,
-                "DAQ Ready":  GREEN,
-                "Out of Tol": AMBER,
-                "Standby":    GREY,
-            },
-            initial="Standby",
-        )
-        self._toolbar_center_frame = _add_toolbar_center_frame(self.fig)
+        self._toolbar = _tk_toolbar(self.fig)
+        self._set_daq_status: Callable[[str], None]
+        if self._toolbar is not None:
+            _style_toolbar(self._toolbar)
+            self._set_daq_status = _add_status_lamp(self._toolbar, _LAMP_COLORS, initial="Standby")
+        else:
+            self._set_daq_status = lambda _status: None
 
-        # Connect canvas events
         self.fig.canvas.mpl_connect("close_event", self._on_close)
         self.fig.canvas.mpl_connect("key_press_event", self._on_key)
 
-    def _build_layout(self) -> None:
-        """Axes labels, ticks, secondary axis, reference lines, buttons."""
-        if self.fig.canvas.manager is not None:
-            self.fig.canvas.manager.set_window_title("FlowGrind - XY Plotter")
+    def _build_axes(self) -> None:
+        """Pressure axis (left), flow axis (right), quadrant labels,
+        reference lines, and the live-point markers."""
+        ax = self.ax
+        ax.set_xlabel("Spool Position (in)")
+        ax.set_xlim(-STROKE, STROKE)
+        ax.set_xticks(np.arange(-STROKE, STROKE, STROKE / 4))
+        ax.set_ylabel("Pressure (psi)")
+        ax.set_ylim(-SUPPLY_PRESSURE, SUPPLY_PRESSURE)
+        ax.set_yticks(np.arange(-SUPPLY_PRESSURE, SUPPLY_PRESSURE, SUPPLY_PRESSURE / 3))
 
-        # Primary axis  (pressure / position)
-        self.ax.set_xlabel("Spool Position (in)")
-        self.ax.set_xlim(-STROKE, STROKE)
-        self.ax.set_xticks(np.arange(-STROKE, STROKE, STROKE / 4))
-        self.ax.set_ylabel("Pressure (psi)")
-        self.ax.set_ylim(-SUPPLY_PRESSURE, SUPPLY_PRESSURE)
-        self.ax.set_yticks(np.arange(-SUPPLY_PRESSURE, SUPPLY_PRESSURE, SUPPLY_PRESSURE / 3))
-
-        # Secondary axis  (flow)
-        self.flow_ax: Axes = self.ax.twinx()
+        self.flow_ax: Axes = ax.twinx()
         self.flow_ax.set_ylabel("Flow (gpm)")
         self.flow_ax.set_ylim(-FLOW_LIMIT, FLOW_LIMIT)
         self.flow_ax.set_yticks(np.linspace(-FLOW_LIMIT, FLOW_LIMIT, 5))
         self.flow_ax.grid(False)
 
-        # Disable the toolbar's "x=... y=..." cursor coordinate readout —
-        # the indicator cards/live value line cover that need.
-        self.ax.format_coord = lambda x, y: ""
+        # Disable the toolbar's "x=... y=..." cursor readout — the indicators
+        # and live markers cover that need.
+        ax.format_coord = lambda x, y: ""
         self.flow_ax.format_coord = lambda x, y: ""
 
-        # Quadrant labels
         for label, (x, y) in {"D": (0.95, 0.9), "B": (0.05, 0.9),
                                "A": (0.95, 0.1), "C": (0.05, 0.1)}.items():
-            self.ax.annotate(label, xy=(x, y), xycoords="axes fraction",
-                             fontsize=14, fontweight="bold", color=GREY,
-                             ha="center", va="center")
+            ax.annotate(label, xy=(x, y), xycoords="axes fraction",
+                        fontsize=14, fontweight="bold", color=GREY,
+                        ha="center", va="center")
 
-        # Horizontal reference lines on flow axis
         for frac in (0.1, 0.3):
             self.flow_ax.axhline(y= FLOW_LIMIT * frac, color=GRID, linestyle="--", linewidth=1)
             self.flow_ax.axhline(y=-FLOW_LIMIT * frac, color=GRID, linestyle="--", linewidth=1)
 
-        # Info text box (pinned to the upper-right corner of the axes)
+        # Live tracking dots for the newest sample of the active sweep
+        self.live_point_ax, = ax.plot([], [], marker="o", color=RED, markersize=5, zorder=10)
+        self.live_point_flow, = self.flow_ax.plot([], [], marker="o", color=RED, markersize=5, zorder=10)
+
+    def _build_header(self) -> None:
+        """Result text box, plot-loop timing readout, and P/N / S/N fields."""
+        # Result/info text, pinned to the upper-right corner of the axes
         self.part_text = self.ax.text(
             0.98, 0.95, "",
             transform=self.ax.transAxes,
@@ -475,13 +529,11 @@ class XYPlotter:
                       facecolor=PLOT_BG, edgecolor="none", linewidth=0),
         )
 
-        # Timing diagnostic — centered in the toolbar, independent of the
-        # status lamp (which sits on the toolbar's right), when available
-        # (real Tk window); otherwise (no toolbar) fall back to figure-level text.
-        if self._toolbar_center_frame is not None:
-            self.timing_text = _TkLabelText(
-                _add_toolbar_label(self._toolbar_center_frame, color=GREY)
-            )
+        # Timing diagnostic — on the toolbar (left of the status lamp) when
+        # there is one; otherwise as figure text in the bottom-right corner.
+        self.timing_text: _SettableText
+        if self._toolbar is not None:
+            self.timing_text = _TkLabelText(_add_toolbar_label(self._toolbar, color=GREY))
             self.timing_text.set_text("Plot Loop: -- ms")
         else:
             self.timing_text = self.fig.text(
@@ -490,127 +542,75 @@ class XYPlotter:
                 verticalalignment="bottom", horizontalalignment="right", color=GREY,
             )
 
-        # Part/serial identification — centered at the top of the graph.
-        # P/N is an editable TextBox (operator can correct it without
-        # restarting); S/N stays plain text (set via preUUT()'s prompt).
-        self.on_part_number_change: Optional[Callable[[str], None]] = None
+        # S/N is plain text (set via preUUT()'s prompt); P/N is an editable
+        # TextBox so the operator can correct it without restarting.
         self.sn_text = self.fig.text(
             0.48, 0.95, "",
             fontsize=8, family="monospace", fontweight="bold",
             verticalalignment="center", horizontalalignment="left", color=INK,
         )
         _pin_text_above_left(self.fig, self.sn_text, self.ax, x_offset_px=410, gap_px=25)
+
         ax_pn = self.fig.add_axes([0.36, 0.916, 0.14, 0.068])
         self.pn_textbox = _SafeTextBox(ax_pn, "P/N: ", initial="")
         self.pn_textbox.label.set_fontsize(8)
         self.pn_textbox.label.set_color(GREY)
         self.pn_textbox.text_disp.set_fontsize(8)
         self.pn_textbox.text_disp.set_fontweight("bold")
-        ax_pn.patch.set_edgecolor("none")
-        ax_pn.patch.set_linewidth(0)
-        for spine in ax_pn.spines.values():
-            spine.set_visible(False)
+        _hide_frame(ax_pn)
         self.pn_textbox.on_submit(self._on_pn_submit)
         _pin_axes_above_left(
-            self.fig, ax_pn, self.ax, width_px=140, height_px=34, x_offset_px=260, gap_px=8,
+            self.fig, ax_pn, self.ax, width_px=140, height_px=34, x_offset_px=260, gap_px=_ROW_GAP_PX,
         )
 
-        # Live indicators — Spool/Pressure/Flow. Pressure+Flow combine into a
-        # single "2,987 psi · 0.03 gpm" readout packed into the toolbar
-        # (left side, next to the default Home/Pan/Zoom/Save buttons) when
-        # available (real Tk window); Spool Pos. stays as a fixed-pixel-size
-        # card pinned above the graph. No-toolbar backends fall back to
-        # separate cards for all three.
-        specs = (
-            ("spool",    "Spool Pos.", "in",  INK),
-            ("pressure", "Pressure",   "psi", RED),
-            ("flow",     "Flow",       "gpm", BLUE),
-        )
-        self._indicator_values: Dict[str, object] = {}
-        card_specs = specs
-        if self._lamps_frame is not None:
+    def _build_indicators(self) -> None:
+        """Live Spool Pos./Pressure/Flow readouts.
+
+        With a Tk toolbar, Pressure+Flow share one centered toolbar readout
+        and Spool Pos. is a card above the graph with a "Zero" button beside
+        it.  Without one, all three are cards side by side (no Zero button).
+        Cards are anchored a fixed gap above the graph's top edge (not the
+        figure's), so they never drift into the plot on short windows.
+        """
+        self._indicator_values: Dict[str, _SettableText] = {}
+        self._pressure_flow_text: Optional[_SettableText]
+        if self._toolbar is not None:
             self._pressure_flow_text = _TkLabelText(
-                _add_toolbar_combo_readout(self.fig, color=INK)
+                _add_toolbar_combo_readout(self._toolbar, color=INK)
             )
-            card_specs = specs[:1]
+            card_specs = _INDICATORS[:1]
         else:
             self._pressure_flow_text = None
+            card_specs = _INDICATORS
 
-        if card_specs:
-            # Anchored above self.ax (gap_px above its top edge) rather than
-            # a fixed pixel offset from the figure's top edge — so the row
-            # keeps a constant gap above the graph instead of drifting down
-            # into it once the window gets short enough that the (fraction-
-            # based) axes top edge rises above a fixed-from-figure-top pin.
-            card_w_px, card_h_px, card_gap_px = 160, 34, 10
-            for i, (key, label, unit, color) in enumerate(card_specs):
-                card_ax, value_text = _draw_indicator_card(
-                    self.fig, [0.1, 0.9, 0.1, 0.05], label, unit, color
-                )
-                _pin_axes_above_left(
-                    self.fig, card_ax, self.ax, width_px=card_w_px, height_px=card_h_px,
-                    x_offset_px=i * (card_w_px + card_gap_px), gap_px=8,
-                )
-                self._indicator_values[key] = value_text
+        for i, (key, label, unit, color) in enumerate(card_specs):
+            card_ax, value_text = _draw_indicator_card(
+                self.fig, [0.1, 0.9, 0.1, 0.05], label, unit, color
+            )
+            _pin_axes_above_left(
+                self.fig, card_ax, self.ax, width_px=_CARD_W_PX, height_px=_CARD_H_PX,
+                x_offset_px=i * (_CARD_W_PX + _CARD_GAP_PX), gap_px=_ROW_GAP_PX,
+            )
+            self._indicator_values[key] = value_text
 
-            # "Zero" button — resets the Spool Pos. readout to 0.000, right
-            # next to its card (skipped when the no-toolbar fallback shows all
-            # three cards side by side).
-            if len(card_specs) == 1:
-                ax_zero = self.fig.add_axes([0.1, 0.9, 0.05, 0.05])
-                self.btn_zero_spool = Button(ax_zero, "Zero")
-                self.btn_zero_spool.on_clicked(self._zero_spool_pos)
-                style_button(self.btn_zero_spool, fill=PANEL_2, text_color=INK,
-                             bold=False, fontsize=8)
-                _pin_axes_above_left(
-                    self.fig, ax_zero, self.ax, width_px=50, height_px=card_h_px,
-                    x_offset_px=card_w_px + card_gap_px, gap_px=8,
-                )
+        if self._pressure_flow_text is not None:
+            ax_zero = self.fig.add_axes([0.1, 0.9, 0.05, 0.05])
+            self.btn_zero_spool = Button(ax_zero, "Zero")
+            self.btn_zero_spool.on_clicked(self._zero_spool_pos)
+            style_button(self.btn_zero_spool, fill=PANEL_2, text_color=INK,
+                         bold=False, fontsize=8)
+            _pin_axes_above_left(
+                self.fig, ax_zero, self.ax, width_px=50, height_px=_CARD_H_PX,
+                x_offset_px=_CARD_W_PX + _CARD_GAP_PX, gap_px=_ROW_GAP_PX,
+            )
 
-        # Start/Stop button
+    def _build_run_button(self) -> None:
+        """Start/Stop button, pinned to the figure's top-right corner."""
         ax_run = self.fig.add_axes([0.80, 0.93, 0.12, 0.05])
         self.btn_run = Button(ax_run, "Start")
         self.btn_run.on_clicked(self._toggle_run)
-        style_button(self.btn_run, fill=GREEN, text_color="#FFFFFF", bold=False, fontsize=9)
+        style_button(self.btn_run, fill=GREEN, text_color=WHITE, bold=False, fontsize=9)
         _pin_axes_top_right(self.fig, ax_run, width_px=90, height_px=26, right_px=20, top_px=15)
-
-    def _init_state(self) -> None:
-        """Initialise all mutable state containers."""
-        # series_data: persistent store for every plotted series
-        self.series_data: Dict[SeriesKey, Dict[str, list]] = {}
-        # lines: matplotlib Line2D objects keyed by series_id
-        self.lines: Dict[SeriesKey, plt.Line2D] = {}
-        # dynamic_annotations: post-sweep artist list (cleared on reset)
-        self.dynamic_annotations: List[plt.Annotation] = []
-
-        self.is_running: bool = False
-        self._last_frame_time: float = time.time()
-
-        # Optional callable () -> (x, flow, pressure), polled every animation
-        # frame while idle (no sweep running) so the indicators show live
-        # sensor values even between tests, not just "--". Set by the host
-        # (e.g. TPI.hw.read_all_channels) — left None disables idle polling.
-        self.idle_reader: Optional[Callable[[], Tuple[float, float, float]]] = None
-
-        # Optional callable () -> bool reporting whether the DAQ channels
-        # are connected/healthy. Drives the panel lamp's "DAQ Ready" vs.
-        # "Out of Tol" state while idle. Set by the host (e.g. TPI).
-        self.is_channels_ready: Optional[Callable[[], bool]] = None
-
-        self._base_window_title: str = "FlowGrind - XY Plotter"
-        self._last_timestamp: str = ""
-
-        # Thread-safe queues
-        self.data_queue:  queue.Queue[DataPoint] = queue.Queue()
-        self.event_queue: queue.Queue[dict]      = queue.Queue()
-
-        # Live tracking dots for the active sweep
-        self.live_point_ax, = self.ax.plot([], [], marker="o", color=RED, markersize=5, zorder=10)
-        self.live_point_flow, = self.flow_ax.plot([], [], marker="o", color=RED, markersize=5, zorder=10)
-
-        # Thread lifecycle
-        self._stop_event = threading.Event()
-        self.abort_event = threading.Event()
 
     @property
     def pressure_ids(self) -> frozenset:
@@ -623,7 +623,7 @@ class XYPlotter:
         return self._stop_event
 
     # ------------------------------------------------------------------
-    # Background thread (Producer / QMH event loop)
+    # Background command loop (QMH)
     # ------------------------------------------------------------------
 
     def _start_background_thread(self) -> None:
@@ -633,29 +633,29 @@ class XYPlotter:
         self._event_thread.start()
 
     def _event_loop(self) -> None:
-        """
-        LabVIEW-style QMH event loop.
-
-        • Blocking get(timeout=...) handles discrete commands immediately.
-        • queue.Empty branch == Timeout case: perform cyclic simulation poll.
-        """
+        """Service event_queue until EXIT; the get() timeout lets the loop
+        notice _stop_event even when no commands arrive."""
         while not self._stop_event.is_set():
             try:
                 cmd_dict = self.event_queue.get(timeout=self._interval / 1000.0)
-                self._handle_command(cmd_dict)
             except queue.Empty:
-                pass
+                continue
+            self._handle_command(cmd_dict)
 
     def _handle_command(self, cmd_dict: dict) -> None:
         cmd = cmd_dict.get("cmd", "")
         if cmd == "START":
-            with self.data_queue.mutex:
-                self.data_queue.queue.clear()
+            self._clear_data_queue()   # drop stale samples from a previous run
         elif cmd == "EXIT":
             self._stop_event.set()
+        # "STOP" needs no work here: stop() has already set abort_event.
+
+    def _clear_data_queue(self) -> None:
+        with self.data_queue.mutex:
+            self.data_queue.queue.clear()
 
     # ------------------------------------------------------------------
-    # FuncAnimation consumer
+    # FuncAnimation consumer (GUI thread)
     # ------------------------------------------------------------------
 
     def _start_animation(self) -> None:
@@ -668,110 +668,109 @@ class XYPlotter:
         )
 
     def _update_plot(self, _frame) -> None:
-        """Drain data_queue, update line data, refresh timing display."""
+        """One animation frame.  Never raises: FuncAnimation stops calling a
+        callback forever once it raises, which silently freezes the plot."""
         try:
             self._update_plot_impl()
         except Exception as exc:
-            # FuncAnimation stops calling this callback forever if it ever
-            # raises — that silently halts all plotting with no error shown
-            # to the operator. Log and keep going instead.
             print(f"[Plotter] _update_plot frame failed, skipping: {exc}")
+        # blit=False redraws the whole canvas each frame, so no artist list
+        # needs to be returned.
 
     def _update_plot_impl(self) -> None:
         now = time.time()
-        loop_ms = (now - self._last_frame_time) * 1000
+        self.timing_text.set_text(f"Plot Loop: {(now - self._last_frame_time) * 1000:.1f} ms")
         self._last_frame_time = now
-        self.timing_text.set_text(f"Plot Loop: {loop_ms:.1f} ms")
+        self._refresh_window_title()
 
-        current_timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
-        if current_timestamp != self._last_timestamp:
-            self._last_timestamp = current_timestamp
-            if self.fig.canvas.manager is not None:
-                self.fig.canvas.manager.set_window_title(f"{self._base_window_title} | {current_timestamp}")
-
-        has_new = False
-        last_x, last_y = None, None
-        last_flow, last_pressure = None, None
-        last_sid = None
-        while True:
-            try:
-                series_id, x, y, flow, pressure = self.data_queue.get_nowait()
-                self._ensure_series(series_id)
-                self.series_data[series_id]["X"].append(x)
-                self.series_data[series_id]["Y"].append(y)
-                has_new = True
-                last_x, last_y = x, y
-                last_flow, last_pressure = flow, pressure
-                last_sid = series_id
-            except queue.Empty:
-                break
-
-        if has_new:
+        newest = self._drain_data_queue()
+        if newest is not None:
             for sid, line in self.lines.items():
                 d = self.series_data[sid]
                 line.set_data(d["X"], d["Y"])
+            self._show_live_sample(*newest)
+        elif not self.is_running:
+            self._poll_idle()
 
-            if last_x is not None and last_y is not None and last_sid is not None:
-                if last_sid in self._pressure_ids:
-                    self.live_point_ax.set_data([last_x], [last_y])
-                    self.live_point_flow.set_data([], [])
-                else:
-                    self.live_point_flow.set_data([last_x], [last_y])
-                    self.live_point_ax.set_data([], [])
-
-                self._indicator_values["spool"].set_text(f"{last_x:.3f}")
-                if self._pressure_flow_text is not None:
-                    if last_sid in self._pressure_ids:
-                        self._pressure_flow_text.set_text(f"{last_y:,.1f} psi")
-                    else:
-                        self._pressure_flow_text.set_text(f"{last_y:,.2f} gpm")
-                else:
-                    self._indicator_values["pressure"].set_text(f"{last_pressure:.1f}")
-                    self._indicator_values["flow"].set_text(f"{last_flow:.3f}")
-
-        elif not self.is_running and callable(self.idle_reader):
-            # No sweep running — poll the DAQ directly so the indicators read
-            # live sensor values between tests instead of sitting at "--".
-            # Gated on is_running to avoid two threads reading the same
-            # nidaqmx Task at once (the sweep thread also calls this).
-            # Any hardware read error here must NOT propagate — an exception
-            # raised inside this FuncAnimation callback silently stops all
-            # future redraws, which looks exactly like "the plot stopped
-            # updating" even though the rest of the app is still running.
+    def _drain_data_queue(self) -> Optional[DataPoint]:
+        """Append every queued sample to series_data; return the newest one
+        (None when the queue was empty)."""
+        newest: Optional[DataPoint] = None
+        while True:
             try:
-                x, flow, pressure = self.idle_reader()
+                series_id, x, y, flow, pressure = self.data_queue.get_nowait()
+            except queue.Empty:
+                return newest
+            self._ensure_series(series_id)
+            self.series_data[series_id]["X"].append(x)
+            self.series_data[series_id]["Y"].append(y)
+            newest = (series_id, x, y, flow, pressure)
+
+    def _show_live_sample(self, series_id: SeriesKey, x: float, y: float,
+                          flow: float, pressure: float) -> None:
+        """Move the live marker to the newest sample and update the readouts."""
+        if series_id in self._pressure_ids:
+            self.live_point_ax.set_data([x], [y])
+            self.live_point_flow.set_data([], [])
+            combined = f"{y:,.1f} psi"
+        else:
+            self.live_point_flow.set_data([x], [y])
+            self.live_point_ax.set_data([], [])
+            combined = f"{y:,.2f} gpm"
+        self._show_readings(x, flow, pressure, combined)
+
+    def _poll_idle(self) -> None:
+        """Between sweeps: read the sensors directly and refresh the lamp.
+
+        Only runs while is_running is False so this never reads the same
+        nidaqmx Task as the sweep thread.  Errors are logged and swallowed —
+        see _update_plot for why nothing may escape a frame."""
+        if not callable(self.idle_reader):
+            return
+        try:
+            x, flow, pressure = self.idle_reader()
+        except Exception as exc:
+            print(f"[Plotter] idle_reader failed, skipping this frame: {exc}")
+        else:
+            self._show_readings(x, flow, pressure, f"{pressure:,.1f} psi · {flow:.2f} gpm")
+
+        if callable(self.is_channels_ready):
+            ready = False
+            try:
+                ready = self.is_channels_ready()
             except Exception as exc:
-                print(f"[Plotter] idle_reader failed, skipping this frame: {exc}")
-            else:
-                self._indicator_values["spool"].set_text(f"{x:.3f}")
-                if self._pressure_flow_text is not None:
-                    self._pressure_flow_text.set_text(f"{pressure:,.1f} psi · {flow:.2f} gpm")
-                else:
-                    self._indicator_values["pressure"].set_text(f"{pressure:.1f}")
-                    self._indicator_values["flow"].set_text(f"{flow:.3f}")
+                print(f"[Plotter] is_channels_ready failed: {exc}")
+            self.set_daq_status("DAQ Ready" if ready else "Out of Tol")
 
-            if callable(self.is_channels_ready):
-                ready = False
-                try:
-                    ready = self.is_channels_ready()
-                except Exception as exc:
-                    print(f"[Plotter] is_channels_ready failed: {exc}")
-                self.set_daq_status("DAQ Ready" if ready else "Out of Tol")
+    def _show_readings(self, x: float, flow: float, pressure: float, combined: str) -> None:
+        """Write Spool Pos., plus either the combined Pressure/Flow toolbar
+        readout (*combined*) or the separate Pressure and Flow cards."""
+        self._indicator_values["spool"].set_text(f"{x:.3f}")
+        if self._pressure_flow_text is not None:
+            self._pressure_flow_text.set_text(combined)
+        else:
+            self._indicator_values["pressure"].set_text(f"{pressure:.1f}")
+            self._indicator_values["flow"].set_text(f"{flow:.3f}")
 
-        # FuncAnimation runs with blit=False, so the full canvas is redrawn
-        # each frame and this callback's return value is never consulted —
-        # no need to build/return an artist list.
+    def _refresh_window_title(self, force: bool = False) -> None:
+        """Show "<base title> | <timestamp>"; only touches the window when the
+        second changes (or *force*)."""
+        timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        if not force and timestamp == self._last_timestamp:
+            return
+        self._last_timestamp = timestamp
+        if self.fig.canvas.manager is not None:
+            self.fig.canvas.manager.set_window_title(f"{self._base_window_title} | {timestamp}")
 
     def _ensure_series(self, series_id: SeriesKey) -> None:
         """Create series_data entry and a blank Line2D on first encounter."""
         if series_id in self.series_data:
             return
-        self.series_data[series_id] = {"X": [], "Y": []}
-        color = GREY
+        self.series_data[series_id] = _empty_series()
         ax = self.ax if series_id in self._pressure_ids else self.flow_ax
         line, = ax.plot(
-            [], [], marker="s", markersize=3, color=color,
-            linewidth=0, markerfacecolor="white", markeredgecolor=color,
+            [], [], marker="s", markersize=3, color=GREY,
+            linewidth=0, markerfacecolor="white", markeredgecolor=GREY,
         )
         self.lines[series_id] = line
 
@@ -783,8 +782,7 @@ class XYPlotter:
         """Start (or resume) data acquisition."""
         self.is_running = True
         self.abort_event.clear()
-        self.btn_run.label.set_text("Stop")
-        recolor_button(self.btn_run, fill=RED, text_color="#FFFFFF")
+        self._paint_run_button("Stop", fill=RED, text_color=WHITE)
         self.set_daq_status("Acquiring")
         self.event_queue.put({"cmd": "START"})
 
@@ -792,50 +790,26 @@ class XYPlotter:
         """Pause data acquisition without resetting state."""
         self.is_running = False
         self.abort_event.set()
-        self.btn_run.label.set_text("Start")
-        recolor_button(self.btn_run, fill=GREEN, text_color="#FFFFFF")
+        self._paint_run_button("Start", fill=GREEN, text_color=WHITE)
         self._reset_live_readouts()
         self.event_queue.put({"cmd": "STOP"})
 
-    def _reset_live_readouts(self) -> None:
-        """Clear the live-point markers and the Spool/Pressure/Flow cards."""
-        self.live_point_ax.set_data([], [])
-        self.live_point_flow.set_data([], [])
-        for value_text in self._indicator_values.values():
-            value_text.set_text("--")
-        if self._pressure_flow_text is not None:
-            self._pressure_flow_text.set_text("--")
-
-    def _set_btn_run_state(self, *, active: bool) -> None:
-        """Configure the Run button's active state and matching label colour."""
-        self.btn_run.label.set_text("Start")
-        self.btn_run.set_active(active)
-        if active:
-            recolor_button(self.btn_run, fill=GREEN, text_color="#FFFFFF")
-        else:
-            recolor_button(self.btn_run, fill=PANEL, text_color=GREY)
-        self.fig.canvas.draw_idle()
-
     def set_idle(self) -> None:
         """Disable the run button after a test completes."""
-        self.is_running = False
-        self._set_btn_run_state(active=False)
-        self._reset_live_readouts()
+        self._leave_running(button_enabled=False)
 
     def set_ready(self) -> None:
         """Re-enable the run button (e.g. after loading new data)."""
-        self.is_running = False
-        self._set_btn_run_state(active=True)
-        self._reset_live_readouts()
+        self._leave_running(button_enabled=True)
 
     def clear(self, _event=None) -> None:
         """Reset all plotted data, annotations, and result text."""
         self.set_ready()
 
-        for k in self.series_data:
-            self.series_data[k] = {"X": [], "Y": []}
-            if k in self.lines:
-                self.lines[k].set_data([], [])
+        for key in self.series_data:
+            self.series_data[key] = _empty_series()
+            if key in self.lines:
+                self.lines[key].set_data([], [])
 
         for ann in self.dynamic_annotations:
             try:
@@ -844,17 +818,8 @@ class XYPlotter:
                 pass
         self.dynamic_annotations.clear()
 
-        with self.data_queue.mutex:
-            self.data_queue.queue.clear()
-
-        # Preserve only header lines (up to and including "Supply Press:")
-        text = self.part_text.get_text()
-        header_lines = []
-        for line in text.split("\n"):
-            header_lines.append(line)
-            if "Supply Press:" in line:
-                break
-        self.part_text.set_text("\n".join(header_lines) + "\n")
+        self._clear_data_queue()
+        self.part_text.set_text(_keep_header(self.part_text.get_text()))
         self._reset_live_readouts()
         self.fig.canvas.draw_idle()
 
@@ -889,9 +854,7 @@ class XYPlotter:
 
     def set_window_title(self, title: str) -> None:
         self._base_window_title = title
-        self._last_timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
-        if self.fig.canvas.manager is not None:
-            self.fig.canvas.manager.set_window_title(f"{self._base_window_title} | {self._last_timestamp}")
+        self._refresh_window_title(force=True)
 
     def set_part_info(self, part_number: str, serial_number: str) -> None:
         """Show the part/serial number at the top of the graph."""
@@ -899,19 +862,44 @@ class XYPlotter:
             self.pn_textbox.set_val(part_number)
         self.sn_text.set_text(f"S/N: {serial_number or '—'}")
 
-    def _on_pn_submit(self, text: str) -> None:
-        """Notify the host (e.g. TPI) when the operator edits P/N and presses Enter."""
-        if callable(self.on_part_number_change):
-            self.on_part_number_change(text.strip())
-
     def set_daq_status(self, status: str) -> None:
         """Switch the toolbar's panel lamp to one of "Acquiring", "DAQ Ready",
         "Out of Tol", or "Standby". No-op when there's no Tk toolbar."""
         self._set_daq_status(status)
 
     # ------------------------------------------------------------------
-    # Internal event handlers
+    # Internal helpers and event handlers
     # ------------------------------------------------------------------
+
+    def _paint_run_button(self, label: str, *, fill: str, text_color: str) -> None:
+        self.btn_run.label.set_text(label)
+        recolor_button(self.btn_run, fill=fill, text_color=text_color)
+
+    def _leave_running(self, *, button_enabled: bool) -> None:
+        """Drop out of the running state, showing "Start" either enabled
+        (green) or disabled (greyed out), and clear the live readouts."""
+        self.is_running = False
+        self.btn_run.set_active(button_enabled)
+        if button_enabled:
+            self._paint_run_button("Start", fill=GREEN, text_color=WHITE)
+        else:
+            self._paint_run_button("Start", fill=PANEL, text_color=GREY)
+        self.fig.canvas.draw_idle()
+        self._reset_live_readouts()
+
+    def _reset_live_readouts(self) -> None:
+        """Clear the live-point markers and the Spool/Pressure/Flow readouts."""
+        self.live_point_ax.set_data([], [])
+        self.live_point_flow.set_data([], [])
+        for value_text in self._indicator_values.values():
+            value_text.set_text("--")
+        if self._pressure_flow_text is not None:
+            self._pressure_flow_text.set_text("--")
+
+    def _on_pn_submit(self, text: str) -> None:
+        """Notify the host (e.g. TPI) when the operator edits P/N and presses Enter."""
+        if callable(self.on_part_number_change):
+            self.on_part_number_change(text.strip())
 
     def _toggle_run(self, _event) -> None:
         if self.is_running:
