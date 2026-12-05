@@ -9,6 +9,15 @@ Downloaded 2026-12-04 for the review of the 3-way lap test.
 | `PowerMotion_Expansion_of_the_null_zone.html` | Power & Motion article, *Expansion of the null zone*: overlap vs. underlap, lap sign convention, gain at null. Saved web page; images and styling load from the web. | https://www.powermotiontech.com/hydraulic-valves/expansion-null-zone |
 | `HydraulicsPneumatics_Asymmetrical_overlap.html` | Hydraulics & Pneumatics article, *Asymmetrical overlap*: unequal lap on the metering edges and the resulting null shift. Saved web page; images and styling load from the web. | https://www.hydraulicspneumatics.com/hydraulic-valves/asymmetrical-overlap |
 
+## Moved from the former `Archieve/` folder
+
+| File | What it is |
+|---|---|
+| `HR70600008-Rev- FG Validation Report.pdf` | Woodward HRT flow-grind validation report: new DAQ system vs. X&Y recorder; lap, pressure-gain and leakage specs; Appendix A has the recorder and DAQ test plots. |
+| `Servo Validation Report -HR70300070-RevB.pdf` | Servo validation report HR70300070, Rev B. |
+| `Moog_tb117[1].pdf` | Moog technical bulletin 117. |
+| `TPI_FG.py`, `XYPlotter.py` | The original flow-grind test program and plotter that the current app was refactored from (reference only; not used by the app). |
+
 ## Not downloaded
 
 - **SAE ARP490G, *Electrohydraulic Servovalves*** (defines servovalve terms, including lap). Paid standard: https://saemobilus.sae.org/standards/arp490g-electrohydraulic-servovalves
