@@ -268,7 +268,7 @@ class HardwareInterface:
         Perform a full stroke sweep on a background thread.
 
         When SIMULATE_SWEEPS is True (or no DAQ task is connected), replays
-        (X, Y) samples from the corresponding CSV in Simulation Files/.
+        (X, Y) samples from the corresponding CSV in FG Sim Files/.
         Otherwise reads live channels via read_all_channels() and pushes
         (test_id, x, y, flow, pressure) tuples to data_queue.
         """

@@ -14,7 +14,7 @@ from typing import Dict
 # Hardware / fixture constants
 # ---------------------------------------------------------------------------
 SIMULATION: bool = False            # True → no DAQ task at all (idle indicators read zeros); False → connect a live NI-DAQmx task (incl. virtual/simulated devices configured in NI MAX), used for idle indicator reads
-SIMULATE_SWEEPS: bool = True        # True → test sweeps replay the CSV files in Simulation Files/, regardless of SIMULATION (live DAQ is still used for idle indicator reads between tests)
+SIMULATE_SWEEPS: bool = True        # True → test sweeps replay the CSV files in FG Sim Files/, regardless of SIMULATION (live DAQ is still used for idle indicator reads between tests)
 
 SUPPLY_PRESSURE: float  = 3000.0       # psi
 STROKE: float           = 10.0         # thousandths of an inch (plot x-axis half-range)
@@ -58,6 +58,25 @@ SUPPLY_PRESSURE_TOLERANCE: float = 25.0  # psi
 
 
 # ---------------------------------------------------------------------------
+# 3-way lap (chart method) and display shift
+# Each 3-way port (C1 = AB sweep, C2 = CD sweep) is read like the flow-grind
+# charts: a reference line through the curve's flat lapped step, a tangent
+# fitted to the sloped side 10–30 % of FLOW_LIMIT above and below the step,
+# and the lap = distance between the tangents along the step line
+# (positive-side edge minus negative-side edge: > 0 overlap, < 0 underlap).
+# The step flow is the median flow of samples with |x| <= LAP_ZERO_WINDOW.
+#
+# After the lap is computed on the raw profile, sweeps in LAP_SHIFT_MODES are
+# moved in X and Y for display — with their step line, tangents, edge
+# markers and lap label — so the red (down) edge on the step line lands on
+# (0, 0):   dx = -(red edge x),   dy = -(step flow).   Results don't change.
+# ---------------------------------------------------------------------------
+LAP_SHIFT_MODES = ("3way-C1", "3way-C2")      # 3-way AB and CD
+LAP_ZERO_WINDOW:     float = 1.0   # half-width around x = 0 used to find the flat step, x-axis units
+LAP_ZERO_MIN_POINTS: int   = 3     # fewer samples in the window → step not found, lap not measured
+
+
+# ---------------------------------------------------------------------------
 # Test sequence definition
 # Each entry maps a logical test_id to its mode string, window title, and
 # CSV simulation file.  Adding a new test point means adding one entry here.
@@ -71,12 +90,12 @@ class TestConfig:
 
 
 TEST_SEQUENCE: Dict[int, TestConfig] = {
-    0: TestConfig(0, "3way-C1",  "FlowGrind - 3way Lap",      "Simulation Files/3way_AB.csv"),
-    1: TestConfig(1, "3way-C2",  "FlowGrind - 3way Lap",      "Simulation Files/3way_CD.csv"),
-    2: TestConfig(2, "4wayLap",  "FlowGrind - 4way Lap",      "Simulation Files/4way_AB.csv"),
-    3: TestConfig(3, "NoLoad",   "FlowGrind - No Load Drift", "Simulation Files/NoLoad.csv"),
-    4: TestConfig(4, "PG",       "FlowGrind - Pressure Gain", "Simulation Files/PG.csv"),
-    5: TestConfig(5, "Leak",     "FlowGrind - Leakage",       "Simulation Files/Leak.csv"),
+    0: TestConfig(0, "3way-C1",  "FlowGrind - 3way Lap",      "FG Sim Files/3way_AB.csv"),
+    1: TestConfig(1, "3way-C2",  "FlowGrind - 3way Lap",      "FG Sim Files/3way_CD.csv"),
+    2: TestConfig(2, "4wayLap",  "FlowGrind - 4way Lap",      "FG Sim Files/4way_AB.csv"),
+    3: TestConfig(3, "NoLoad",   "FlowGrind - No Load Drift", "FG Sim Files/NoLoad.csv"),
+    4: TestConfig(4, "PG",       "FlowGrind - Pressure Gain", "FG Sim Files/PG.csv"),
+    5: TestConfig(5, "Leak",     "FlowGrind - Leakage",       "FG Sim Files/Leak.csv"),
 }
 
 # Which test_ids belong to window 1 vs window 2

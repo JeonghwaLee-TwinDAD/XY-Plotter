@@ -37,6 +37,9 @@ import numpy as np
 from matplotlib.animation import FuncAnimation
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
+from matplotlib.lines import Line2D
+from matplotlib.text import Text
+from matplotlib.transforms import Bbox
 from matplotlib.widgets import Button, TextBox
 
 from config import FLOW_LIMIT, STROKE, SUPPLY_PRESSURE
@@ -353,6 +356,20 @@ _CARD_W_PX    = 160
 _CARD_H_PX    = 34
 _CARD_GAP_PX  = 10     # horizontal gap between cards
 
+# Annotation placement (see XYPlotter.arrange_annotations).
+_LABEL_GAP_PX = 6      # minimum clearance between a label and other text
+_DATA_PAD_PX  = 4      # data within this distance of a label counts as covered
+# Positions tried for a label, in order of preference, as (x sign, y sign,
+# distance scale) applied to its original offset: same direction first
+# (as is, shorter, longer), then mirrored left/right, up/down, and both.
+_LABEL_CANDIDATES: Tuple[Tuple[int, int, float], ...] = tuple(
+    (sx, sy, scale)
+    for sx, sy in ((1, 1), (-1, 1), (1, -1), (-1, -1))
+    for scale in (1.0, 0.75, 1.3, 1.7)
+)
+_FLIP_HA = {"left": "right", "right": "left"}
+_FLIP_VA = {"top": "bottom", "bottom": "top"}
+
 SeriesKey = int | str          # raw int for live data; str for overlay artists
 DataPoint = Tuple[SeriesKey, float, float, float, float]   # id, x, y, flow, pressure
 
@@ -479,6 +496,9 @@ class XYPlotter:
 
         self.fig.canvas.mpl_connect("close_event", self._on_close)
         self.fig.canvas.mpl_connect("key_press_event", self._on_key)
+        # Label offsets are in points but the data scales with the window,
+        # so re-check annotation clearance whenever the window is resized.
+        self.fig.canvas.mpl_connect("resize_event", lambda _evt: self.arrange_annotations())
 
     def _build_axes(self) -> None:
         """Pressure axis (left), flow axis (right), quadrant labels,
@@ -848,9 +868,146 @@ class XYPlotter:
         self.series_data[key] = {"X": x, "Y": y}
         self.lines[key] = artist
 
+    def shift_series(self, series_id: SeriesKey, dx: float, dy: float) -> None:
+        """Move every point of *series_id* by (dx, dy) and redraw its line."""
+        entry = self.series_data.get(series_id)
+        if not entry:
+            return
+        entry["X"] = [x + dx for x in entry["X"]]
+        entry["Y"] = [y + dy for y in entry["Y"]]
+        line = self.lines.get(series_id)
+        if line is not None:
+            line.set_data(entry["X"], entry["Y"])
+        self.fig.canvas.draw_idle()
+
+    def shift_annotations(self, series_id: SeriesKey, dx: float, dy: float) -> None:
+        """Move the anchor (arrow tip) of every dynamic annotation tagged with
+        *series_id* (its ``series_id`` attribute) by (dx, dy)."""
+        for ann in self.dynamic_annotations:
+            if getattr(ann, "series_id", None) == series_id:
+                x, y = ann.xy
+                ann.xy = (x + dx, y + dy)
+        self.fig.canvas.draw_idle()
+
     def add_annotation(self, ann: plt.Annotation) -> None:
         """Register a dynamic annotation for lifecycle management."""
         self.dynamic_annotations.append(ann)
+
+    def arrange_annotations(self) -> None:
+        """
+        Keep every dynamic annotation's label inside the plot and clear of
+        the other labels, the results box, and the quadrant letters.
+
+        Labels are handled in the order they were added.  A label keeps its
+        original offset unless that position clashes (overlaps other text or
+        leaves the plot); covering data alone does not move it.  A clashing
+        label moves to the clear alternative from _LABEL_CANDIDATES that
+        covers the least plotted data (markers, fit and slope lines).
+        Annotations whose anchor point is outside the plot are skipped
+        (matplotlib does not draw them).  Only label positions change —
+        never the anchor (arrow tip).
+        """
+        get_renderer = getattr(self.fig.canvas, "get_renderer", None)
+        if get_renderer is None or not self.dynamic_annotations:
+            return
+        try:
+            renderer = get_renderer()
+            plot_box = self.ax.get_window_extent(renderer)
+            placed = {id(a) for a in self.dynamic_annotations}
+            obstacles = [
+                self._text_box_px(t, renderer).padded(_LABEL_GAP_PX)
+                for ax in (self.ax, self.flow_ax) for t in ax.texts
+                if id(t) not in placed and t.get_visible() and t.get_text().strip()
+            ]
+            points = self._data_points_px()
+            for ann in self.dynamic_annotations:
+                if not self._anchor_in_plot(ann, plot_box):
+                    continue
+                box = self._place_label(ann, renderer, plot_box, obstacles, points)
+                obstacles.append(box.padded(_LABEL_GAP_PX))
+        except Exception as exc:
+            # Layout is cosmetic; never let it break a test run.
+            print(f"[Plotter] arrange_annotations failed: {exc}")
+            return
+        self.fig.canvas.draw_idle()
+
+    def _text_box_px(self, text: Text, renderer) -> Bbox:
+        """Pixel box of *text*, grown by its background box's padding (if any)."""
+        box = text.get_window_extent(renderer)
+        patch = text.get_bbox_patch()
+        if patch is None:
+            return box
+        pad_pt = text.get_fontsize() * getattr(patch.get_boxstyle(), "pad", 0.3)
+        return box.padded(pad_pt * self.fig.dpi / 72.0)
+
+    @staticmethod
+    def _anchor_in_plot(ann: plt.Annotation, plot_box: Bbox) -> bool:
+        if ann.xycoords != "data" or ann.axes is None:
+            return True
+        x, y = ann.axes.transData.transform(ann.xy)
+        return bool(plot_box.contains(x, y))
+
+    def _data_points_px(self) -> np.ndarray:
+        """Pixel positions occupied by plotted series and overlays: every
+        data point, plus a point every few pixels along drawn lines (fits,
+        PG slope)."""
+        chunks = []
+        for line in self.lines.values():
+            if not isinstance(line, Line2D) or not line.get_visible():
+                continue
+            xy = np.column_stack((np.asarray(line.get_xdata(), float),
+                                  np.asarray(line.get_ydata(), float)))
+            xy = xy[np.isfinite(xy).all(axis=1)]
+            if not len(xy):
+                continue
+            px = line.get_transform().transform(xy)
+            chunks.append(px)
+            if line.get_linestyle() in ("None", "", " ") or line.get_linewidth() <= 0:
+                continue
+            for a, b in zip(px[:-1], px[1:]):
+                n = int(np.hypot(*(b - a)) // 4)
+                if n > 1:
+                    chunks.append(a + np.linspace(0.0, 1.0, n + 1)[1:-1, None] * (b - a))
+        return np.vstack(chunks) if chunks else np.empty((0, 2))
+
+    @staticmethod
+    def _place_label(ann: plt.Annotation, renderer, plot_box: Bbox,
+                     obstacles: List[Bbox], points: np.ndarray) -> Bbox:
+        """Move *ann*'s label to its best candidate position; return its pixel box."""
+        if not hasattr(ann, "_preferred_layout"):
+            ann._preferred_layout = (tuple(ann.xyann), ann.get_ha(), ann.get_va())
+        (dx, dy), ha, va = ann._preferred_layout
+
+        best_key, best = None, None
+        for order, (sx, sy, scale) in enumerate(_LABEL_CANDIDATES):
+            layout = ((sx * dx * scale, sy * dy * scale),
+                      _FLIP_HA.get(ha, ha) if sx < 0 else ha,
+                      _FLIP_VA.get(va, va) if sy < 0 else va)
+            ann.xyann = layout[0]
+            ann.set_ha(layout[1])
+            ann.set_va(layout[2])
+            ann.update_positions(renderer)
+            box = Text.get_window_extent(ann, renderer)   # label only, not the arrow
+
+            outside = not (box.x0 >= plot_box.x0 and box.x1 <= plot_box.x1
+                           and box.y0 >= plot_box.y0 and box.y1 <= plot_box.y1)
+            clashes = int(outside) + sum(box.overlaps(o) for o in obstacles)
+            if order == 0 and clashes == 0:
+                return box                    # original position is clear: keep it
+            near = box.padded(_DATA_PAD_PX)
+            covered = int(((points[:, 0] >= near.x0) & (points[:, 0] <= near.x1)
+                           & (points[:, 1] >= near.y0) & (points[:, 1] <= near.y1)).sum())
+            key = (clashes, covered, order)
+            if best_key is None or key < best_key:
+                best_key, best = key, (layout, box)
+            if clashes == 0 and covered == 0:
+                break
+
+        (xyann, ha_best, va_best), box = best
+        ann.xyann = xyann
+        ann.set_ha(ha_best)
+        ann.set_va(va_best)
+        return box
 
     def set_window_title(self, title: str) -> None:
         self._base_window_title = title

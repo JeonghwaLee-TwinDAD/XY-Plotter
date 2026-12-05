@@ -22,6 +22,8 @@ from config import (
     LAB_DISPLACEMENT_MAX,
     LAB_DISPLACEMENT_MIN,
     LAP_CONDITION,
+    LAP_ZERO_MIN_POINTS,
+    LAP_ZERO_WINDOW,
     LEAKAGE_MAX,
     NO_LOAD_DRIFT_MAX,
     NO_LOAD_DRIFT_MIN,
@@ -54,7 +56,7 @@ class LapRegression:
     masked_xy:  np.ndarray          # points inside the ROI polygon, shape (N, 2)
     slope:      float
     intercept:  float
-    x_intercept_raw:   float        # in encoder counts (unscaled)
+    x_intercept_raw:   float        # where the line meets the reference flow level (unscaled)
     x_intercept_inch:  float        # scaled to inches
 
 
@@ -64,10 +66,11 @@ class LapResult(AnalysisResult):
     down: Optional[LapRegression] = None
 
 
-def _lap_roi_polygon(sign: float) -> Path:
-    """Return the flow-axis ROI polygon for the upper (sign=+1) or lower (sign=-1) band."""
-    lo = sign * FLOW_LIMIT * 0.1
-    hi = sign * FLOW_LIMIT * 0.3
+def _lap_roi_polygon(sign: float, level: float = 0.0) -> Path:
+    """Return the flow-axis ROI polygon for the band 10–30 % of FLOW_LIMIT
+    above (sign=+1) or below (sign=-1) the flow *level*."""
+    lo = level + sign * FLOW_LIMIT * 0.1
+    hi = level + sign * FLOW_LIMIT * 0.3
     if sign < 0:
         lo, hi = hi, lo       # ensure lo < hi regardless of sign
     verts = np.array([
@@ -79,14 +82,14 @@ def _lap_roi_polygon(sign: float) -> Path:
     return Path(verts)
 
 
-def _fit_regression(pts: np.ndarray) -> Optional[LapRegression]:
-    """Fit a line to pts[:,0] vs pts[:,1] and compute the x-intercept."""
+def _fit_regression(pts: np.ndarray, level: float = 0.0) -> Optional[LapRegression]:
+    """Fit a line to pts[:,0] vs pts[:,1] and find where it meets flow *level*."""
     if len(pts) < 2:
         return None
     m, b = np.polyfit(pts[:, 0], pts[:, 1], 1)
     if m == 0:
         return None
-    x_int_raw  = -b / m
+    x_int_raw  = (level - b) / m
     x_int_inch = x_int_raw * SCALE_FACTOR["X"]
     return LapRegression(
         masked_xy=pts,
@@ -116,34 +119,113 @@ def analyse_lap(data_xy: np.ndarray) -> LapResult:
     return LapResult(up=up_reg, down=down_reg)
 
 
+def lap_step_flow(
+    data_xy: np.ndarray,
+    window: float = LAP_ZERO_WINDOW,
+    min_points: int = LAP_ZERO_MIN_POINTS,
+) -> Optional[float]:
+    """
+    Flow of a lap sweep's flat (lapped) step.
+
+    Returns the median flow of samples with ``|x| <= window``, or None when
+    fewer than *min_points* samples fall inside the window.
+    """
+    near_null = np.abs(data_xy[:, 0]) <= window
+    if np.count_nonzero(near_null) < min_points:
+        return None
+    return float(np.median(data_xy[near_null, 1]))
+
+
 # ---------------------------------------------------------------------------
-# 3-way lap summary (computed after both C1 and C2 sweeps)
+# 3-way lap, read the chart way (one result per control port)
 # ---------------------------------------------------------------------------
+# As on the flow-grind X&Y recorder / DAQ charts (FG report HR70600008,
+# Appendix A): draw a reference line through the curve's flat lapped step,
+# a tangent along the sloped side above and below the step, and read the lap
+# as the distance between the two tangents along the step line.  Signed as
+# in US 5,333,112: positive-side edge minus negative-side edge, so > 0 is
+# overlap and < 0 is underlap.
+
+@dataclass
+class StepLapResult(AnalysisResult):
+    step_flow: Optional[float] = None       # flow of the flat step, gpm (the reference line)
+    up:   Optional[LapRegression] = None    # tangent above the step; x_intercept_* = its edge on the step line
+    down: Optional[LapRegression] = None    # tangent below the step
+    x_pos_edge: float = 0.0                 # edge on the positive-displacement side (x units)
+    x_neg_edge: float = 0.0                 # edge on the negative-displacement side (x units)
+    lap_raw:  float = 0.0                   # x_pos_edge - x_neg_edge (x units); > 0 overlap
+    lap_inch: float = 0.0
+
+    @property
+    def measured(self) -> bool:
+        return self.up is not None and self.down is not None and self.step_flow is not None
+
+
+def analyse_lap_at_step(
+    data_xy: np.ndarray,
+    window: float = LAP_ZERO_WINDOW,
+    min_points: int = LAP_ZERO_MIN_POINTS,
+) -> StepLapResult:
+    """
+    Lap of one 3-way control port, read along the flat step (chart method).
+
+    The step flow is the median flow within ``|x| <= window``.  Each tangent
+    is a linear fit to the points 10–30 % of FLOW_LIMIT above / below the
+    step, and its edge is where it meets the step line.
+    """
+    step = lap_step_flow(data_xy, window, min_points)
+    if step is None:
+        return StepLapResult(
+            summary_text=f"no flat step within ±{window:g} of x = 0", passed=False,
+        )
+
+    up   = _fit_regression(data_xy[_lap_roi_polygon(+1, step).contains_points(data_xy)], step)
+    down = _fit_regression(data_xy[_lap_roi_polygon(-1, step).contains_points(data_xy)], step)
+    if up is None or down is None:
+        return StepLapResult(
+            step_flow=step, up=up, down=down,
+            summary_text="not enough points on a sloped side", passed=False,
+        )
+
+    # Rising curve (flow increases with x): the tangent above the step is the
+    # positive-displacement edge.  Falling curve: the tangent below it is.
+    rising = (up.slope + down.slope) > 0
+    pos, neg = (up, down) if rising else (down, up)
+    lap_raw = pos.x_intercept_raw - neg.x_intercept_raw
+    return StepLapResult(
+        step_flow=step, up=up, down=down,
+        x_pos_edge=pos.x_intercept_raw, x_neg_edge=neg.x_intercept_raw,
+        lap_raw=lap_raw, lap_inch=lap_raw * SCALE_FACTOR["X"],
+    )
+
+
+def describe_step_lap(port: str, r: StepLapResult) -> str:
+    """One results-box line, e.g. "C1 (AB) Lap: 0.0061 in O/L @ step -0.50 gpm"."""
+    if not r.measured:
+        return f"{port} Lap: not measured ({r.summary_text})"
+    kind = "O/L" if r.lap_raw >= 0 else "U/L"
+    return f"{port} Lap: {abs(r.lap_inch):.3g} in {kind} @ step {r.step_flow:+.2f} gpm"
+
 
 @dataclass
 class ThreeWaySummary(AnalysisResult):
-    dist_up:   float = 0.0
-    dist_down: float = 0.0
+    lap_c1_inch: Optional[float] = None     # signed; > 0 overlap
+    lap_c2_inch: Optional[float] = None
 
 
-def summarise_3way(intercepts: Dict[str, float]) -> ThreeWaySummary:
-    """
-    Compute lap distances from the four 3-way x-intercepts.
-
-    Args:
-        intercepts: mapping of ``"<test_id>_up/down"`` → x_intercept_inch.
-                    Must contain keys ``0_up``, ``0_down``, ``1_up``, ``1_down``.
-    """
-    dist_up   = abs(intercepts["0_up"]   - intercepts["1_up"])
-    dist_down = abs(intercepts["0_down"] - intercepts["1_down"])
-
-    text = (
-        f"Lap Condition: {LAP_CONDITION:g} Overlap\n"
-        f"X Scale: {SCALE_FACTOR['X']:g} in/rev, Y Scale: {SCALE_FACTOR['Y']:g} gpm/Hz\n"
-        f"Blue (Up) Lap dS: {dist_up:.3g} in\n"
-        f"Red (Down) Lap dS: {dist_down:.3g} in"
+def summarise_3way(c1: Optional[StepLapResult], c2: Optional[StepLapResult]) -> ThreeWaySummary:
+    """Results-box text for both 3-way ports (C1 = AB sweep, C2 = CD sweep)."""
+    lines = [
+        f"Lap Condition: {LAP_CONDITION:g} Overlap",
+        f"X Scale: {SCALE_FACTOR['X']:g} in/rev, Y Scale: {SCALE_FACTOR['Y']:g} gpm/Hz",
+    ]
+    for port, r in (("C1 (AB)", c1), ("C2 (CD)", c2)):
+        lines.append(describe_step_lap(port, r) if r is not None else f"{port} Lap: not run")
+    return ThreeWaySummary(
+        summary_text="\n".join(lines),
+        lap_c1_inch=c1.lap_inch if c1 is not None and c1.measured else None,
+        lap_c2_inch=c2.lap_inch if c2 is not None and c2.measured else None,
     )
-    return ThreeWaySummary(summary_text=text, dist_up=dist_up, dist_down=dist_down)
 
 
 # ---------------------------------------------------------------------------
