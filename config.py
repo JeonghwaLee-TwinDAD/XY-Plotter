@@ -87,8 +87,10 @@ LAP_DISPLAY_SHIFT:   bool  = True
 
 # ---------------------------------------------------------------------------
 # Test sequence definition
-# Each entry maps a logical test_id to its mode string, window title, and
-# CSV simulation file.  Adding a new test point means adding one entry here.
+# Each entry maps a logical test_id to its mode string, window title, CSV
+# simulation file, and short label (shown on the indicator cards next to a
+# reading that test produced).  Adding a new test point means adding one
+# entry here.
 # ---------------------------------------------------------------------------
 @dataclass
 class TestConfig:
@@ -96,15 +98,16 @@ class TestConfig:
     mode:     str
     title:    str
     sim_file: str
+    label:    str
 
 
 TEST_SEQUENCE: Dict[int, TestConfig] = {
-    0: TestConfig(0, "3way-C1",  "FlowGrind - 3way Lap",      "FG Sim Files/3way_AB.csv"),
-    1: TestConfig(1, "3way-C2",  "FlowGrind - 3way Lap",      "FG Sim Files/3way_CD.csv"),
-    2: TestConfig(2, "4wayLap",  "FlowGrind - 4way Lap",      "FG Sim Files/4way_AB.csv"),
-    3: TestConfig(3, "NoLoad",   "FlowGrind - No Load Drift", "FG Sim Files/NoLoad.csv"),
-    4: TestConfig(4, "PG",       "FlowGrind - Pressure Gain", "FG Sim Files/PG.csv"),
-    5: TestConfig(5, "Leak",     "FlowGrind - Leakage",       "FG Sim Files/Leak.csv"),
+    0: TestConfig(0, "3way-C1",  "FlowGrind - 3way Lap",      "FG Sim Files/3way_AB.csv", "3-Way C1"),
+    1: TestConfig(1, "3way-C2",  "FlowGrind - 3way Lap",      "FG Sim Files/3way_CD.csv", "3-Way C2"),
+    2: TestConfig(2, "4wayLap",  "FlowGrind - 4way Lap",      "FG Sim Files/4way_AB.csv", "4-Way"),
+    3: TestConfig(3, "NoLoad",   "FlowGrind - No Load Drift", "FG Sim Files/NoLoad.csv",  "No Load"),
+    4: TestConfig(4, "PG",       "FlowGrind - Pressure Gain", "FG Sim Files/PG.csv",      "PG"),
+    5: TestConfig(5, "Leak",     "FlowGrind - Leakage",       "FG Sim Files/Leak.csv",    "Leak"),
 }
 
 # Which test_ids belong to window 1 vs window 2

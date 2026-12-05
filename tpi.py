@@ -78,6 +78,11 @@ _TAG_STYLE: dict[str, tuple[str, str]] = {
     "Pressure Gain": (GREEN,  GREEN_SOFT),
     "Leakage":       (PURPLE, PURPLE_SOFT),
 }
+# Selector name for each test mode (shown while "All Sequence" runs it).
+_SELECTOR_NAME: Dict[str, str] = {
+    "3way-C1": "3-Way Lap", "3way-C2": "3-Way Lap", "4wayLap": "4-Way Lap",
+    "NoLoad": "No Load Drift", "PG": "Pressure Gain", "Leak": "Leakage",
+}
 
 
 class CycleButton:
@@ -97,19 +102,28 @@ class CycleButton:
         self.dot, = ax.plot([0.08], [0.5], marker="o", markersize=7,
                              transform=ax.transAxes, clip_on=False)
 
-        self._apply_tag_style()
+        self._apply_tag_style(self.val)
 
-    def _apply_tag_style(self) -> None:
-        ink, soft = _TAG_STYLE.get(self.val, (INK, PANEL))
+    def _apply_tag_style(self, name: str) -> None:
+        ink, soft = _TAG_STYLE.get(name, (INK, PANEL))
         recolor_button(self.btn, fill=soft, text_color=ink)
         self.dot.set_color(ink)
+
+    def show(self, name: str) -> None:
+        """Display *name*, styled like that option, without changing the
+        selection (``val``) — e.g. the test running inside "All Sequence"."""
+        self.btn.label.set_text(name)
+        self._apply_tag_style(name)
+        self.btn.ax.figure.canvas.draw_idle()
+
+    def restore(self) -> None:
+        """Display the selected option again."""
+        self.show(self.val)
 
     def _cycle(self, _event) -> None:
         self.index = (self.index + 1) % len(self.options)
         self.val = self.options[self.index]
-        self.btn.label.set_text(self.val)
-        self._apply_tag_style()
-        self.btn.ax.figure.canvas.draw_idle()
+        self.restore()
 
 
 class TPI:
@@ -117,7 +131,7 @@ class TPI:
 
     def __init__(self) -> None:
         self.supply_press: float = SUPPLY_PRESSURE
-        self.part_number: str   = PART_NUMBER   # editable via the plotter's P/N field
+        self.part_number: str   = PART_NUMBER   # shown in the window title
         self.serial_number: str  = ""           # set by operator before postUUT()
         self._step_laps: Dict[str, an.StepLapResult] = {}   # 3-way lap per mode (C1, C2)
         self._is_executing: bool                 = False
@@ -127,9 +141,11 @@ class TPI:
         self._result_text: str = ""
 
         self.plotter = self._make_plotter(update_interval=50)
+        # Tag each reading on the Pressure/Flow cards with its test.
+        self.plotter.series_labels = {tid: cfg.label for tid, cfg in TEST_SEQUENCE.items()}
         self.hw = HardwareInterface()
-        # Indicators stay live (read straight from the DAQ) whenever no
-        # sweep is running, instead of sitting at "--" between tests.
+        # Between sweeps the indicators show live DAQ readings when the DAQ
+        # is connected; otherwise they hold the last sweep values.
         self.plotter.idle_reader = self.hw.read_all_channels
         # Panel lamp: "DAQ Ready" once the channels are connected, "Out of
         # Tol" until then; "Acquiring" takes over automatically while a
@@ -144,7 +160,6 @@ class TPI:
         p = XYPlotter(update_interval=update_interval)
         p.set_window_title(f"FlowGrind | Test Stand: {TEST_STAND_NUMBER}")
         p.set_part_info(self.part_number, self.serial_number)
-        p.on_part_number_change = self._on_part_number_change
         p.part_text.set_text(self._result_text)
 
         p.btn_run.on_clicked(self._on_restart)
@@ -207,11 +222,20 @@ class TPI:
         if not self.plotter.is_running:
             self.plotter.start()
 
-        for tid in group:
-            if not self.plotter.is_running or self.plotter.abort_event.is_set():
-                break
-            self.execute(tid)
-            
+        # During "All Sequence" the selector shows the test being run, then
+        # goes back to "All Sequence" (finished or stopped).
+        show_each = selection == "All Sequence" and self._test_selector is not None
+        try:
+            for tid in group:
+                if not self.plotter.is_running or self.plotter.abort_event.is_set():
+                    break
+                if show_each:
+                    self._test_selector.show(_SELECTOR_NAME[TEST_SEQUENCE[tid].mode])
+                self.execute(tid)
+        finally:
+            if show_each:
+                self._test_selector.restore()
+
         if self.plotter.is_running:
             self.plotter.set_ready()
 
@@ -228,11 +252,6 @@ class TPI:
         print(f"\n--- FlowGrind Setup | P/N: {self.part_number} ---")
         self.serial_number = input("Enter Serial Number: ").strip()
         self.plotter.set_part_info(self.part_number, self.serial_number)
-
-    def _on_part_number_change(self, value: str) -> None:
-        """Called when the operator edits P/N in the plotter's TextBox."""
-        if value:
-            self.part_number = value
 
     def execute(self, test_id: int) -> None:
         """
@@ -291,7 +310,7 @@ class TPI:
         while sweep_thread.is_alive() or not self.plotter.data_queue.empty():
             if not self.plotter.is_running or self.plotter.abort_event.is_set():
                 break
-            plt.pause(0.01)
+            self.plotter.wait(0.01)       # let the GUI run; redraws are paced by the plotter
 
     def _annotate(self, ann: plt.Annotation, test_id: int) -> None:
         """Tag a freshly-created annotation with its series and register it."""
@@ -479,8 +498,8 @@ class TPI:
 
         ann = self.plotter.flow_ax.annotate(
             f"Max Leakage: {r.max_leak:g} gpm",
-            xy=(r.x_peak, r.y_peak), xytext=(60, 20),
-            textcoords="offset points", ha="left", va="bottom", color=PURPLE,
+            xy=(r.x_peak, r.y_peak), xytext=(-80, 10),        # left of the peak (mirrored across zero)
+            textcoords="offset points", ha="right", va="bottom", color=PURPLE,
             arrowprops=dict(arrowstyle="->", color=PURPLE),
         )
         self._annotate(ann, test_id)
@@ -510,5 +529,7 @@ class TPI:
             self.plotter.part_text.set_text(self._result_text + line)
         else:
             self._result_text += line
-            display = self._result_text + f"Test Stand: {TEST_STAND_NUMBER}, Operator:          "
+            # Test stand is in the window title; P/N and S/N are repeated here
+            # so a saved plot image (which has no title bar) still records them.
+            display = self._result_text + f"P/N: {self.part_number}, S/N: {self.serial_number or '—'}"
             self.plotter.part_text.set_text(display)

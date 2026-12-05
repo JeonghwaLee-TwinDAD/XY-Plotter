@@ -1,15 +1,16 @@
 """
 plotter.py
 ----------
-XYPlotter — a reusable, thread-safe live XY plotting window built on
-matplotlib FuncAnimation.
+XYPlotter — a reusable, thread-safe live XY plotting window built on a
+matplotlib GUI timer.
 
 Threading model (mirrors a LabVIEW QMH + Producer/Consumer):
   • Producer  — any thread (e.g. HardwareInterface.sweep_spool) pushes
     (series_id, x, y, flow, pressure) tuples onto ``data_queue``.
-  • Consumer  — ``_update_plot`` runs on the GUI thread every animation
-    frame: it drains ``data_queue``, redraws the series and live readouts,
-    and polls ``idle_reader`` while no sweep is running.
+  • Consumer  — ``_update_plot`` runs on the GUI thread on every timer
+    tick: it drains ``data_queue``, updates the series and live readouts,
+    polls ``idle_reader`` while no sweep is running, and redraws the canvas
+    only when something changed (see _redraw_if_needed).
   • Command loop — a daemon thread services ``event_queue`` like a QMH
     message handler ("START" drops stale samples, "EXIT" ends the loop).
 
@@ -34,13 +35,12 @@ from typing import Callable, Dict, List, NamedTuple, Optional, Protocol, Sequenc
 import matplotlib as mpl
 import matplotlib.pyplot as plt
 import numpy as np
-from matplotlib.animation import FuncAnimation
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
 from matplotlib.text import Text
 from matplotlib.transforms import Bbox
-from matplotlib.widgets import Button, TextBox
+from matplotlib.widgets import Button
 
 from config import FLOW_LIMIT, STROKE, SUPPLY_PRESSURE
 
@@ -121,14 +121,18 @@ def recolor_button(btn: Button, fill: str, text_color: str = INK) -> None:
     btn.label.set_color(text_color)
 
 
+_CARD_UNIT_W = 0.17     # card-width fraction kept free for the unit text
+
+
 def _draw_indicator_card(fig: Figure, rect: Sequence[float], label: str, unit: str,
                          value_color: str = INK):
     """
     Create a dedicated Axes styled as an indicator card (caption + big
-    colored value + unit). *rect* is its initial [x0, y0, w, h] in
-    figure-fraction — pin it to a fixed pixel size/position afterward so it
-    survives window resizes like a button.
-    Returns (card_ax, value_text).
+    colored value + unit, with a small source tag left of the unit).
+    *rect* is its initial [x0, y0, w, h] in figure-fraction — pin it to a
+    fixed pixel size/position afterward so it survives window resizes like
+    a button.
+    Returns (card_ax, value_text, tag_text).
     """
     card_ax = fig.add_axes(rect)
     card_ax.set_xticks([])
@@ -145,7 +149,11 @@ def _draw_indicator_card(fig: Figure, rect: Sequence[float], label: str, unit: s
                               fontsize=13, color=value_color, fontweight="bold", ha="left", va="center")
     card_ax.text(1 - pad, 0.32, unit, transform=card_ax.transAxes,
                  fontsize=7.5, color=GREY, ha="right", va="center")
-    return card_ax, value_text
+    # Which test (or "Live") the value came from; right edge leaves room
+    # for the unit (up to "gpm").
+    tag_text = card_ax.text(1 - pad - _CARD_UNIT_W, 0.32, "", transform=card_ax.transAxes,
+                            fontsize=6.5, color=GREY, fontstyle="italic", ha="right", va="center")
+    return card_ax, value_text, tag_text
 
 
 # ===========================================================================
@@ -219,12 +227,6 @@ def _pin_axes_above_left(fig: Figure, ax: Axes, ref_ax: Axes, *, width_px: float
 
     _pin(fig, ax, rule)
 
-
-def _pin_text_above_left(fig: Figure, text_artist, ref_ax: Axes, *,
-                         x_offset_px: float, gap_px: float) -> None:
-    """Anchor *text_artist* x_offset_px right of *ref_ax*'s left edge, gap_px above its top edge."""
-    _pin(fig, text_artist,
-         lambda w_px, h_px: _above_left(ref_ax, x_offset_px, gap_px, w_px, h_px))
 
 
 def pin_axes_flush(fig: Figure, ax: Axes, *, width_px: float, height_px: float,
@@ -356,6 +358,11 @@ _CARD_W_PX    = 160
 _CARD_H_PX    = 34
 _CARD_GAP_PX  = 10     # horizontal gap between cards
 
+# A full canvas redraw costs ~100 ms here (mostly text rendering).  After
+# each redraw, wait at least this multiple of its cost before the next, so
+# the GUI stays free for window moves/resizes and input between redraws.
+_DRAW_HEADROOM = 1.5
+
 # Annotation placement (see XYPlotter.arrange_annotations).
 _LABEL_GAP_PX = 6      # minimum clearance between a label and other text
 _DATA_PAD_PX  = 6      # data within this distance of a label counts as covered (allows for marker size / line width)
@@ -398,13 +405,6 @@ class _TkLabelText:
         self._label.configure(text=s)
 
 
-class _SafeTextBox(TextBox):
-    """Work around matplotlib 3.10 decorating TextBox._resize with
-    @_call_with_reparented_event, which accesses event.inaxes on ResizeEvent."""
-
-    def _resize(self, _event) -> None:
-        self.stop_typing()
-
 
 def _empty_series() -> Dict[str, list]:
     return {"X": [], "Y": []}
@@ -435,8 +435,9 @@ class XYPlotter:
     ) -> None:
         """
         Args:
-            update_interval:     FuncAnimation frame interval in milliseconds.
-                                 Use ~10 ms for fast sweeps, ~50 ms for slow ones.
+            update_interval:     GUI timer interval in milliseconds (how often
+                                 queued data is taken in; redraws are paced
+                                 separately — see _redraw_if_needed).
             pressure_series_ids: Series IDs that belong on the primary pressure
                                  axis.  All other integer IDs go to flow_ax.
         """
@@ -462,8 +463,10 @@ class XYPlotter:
         self.dynamic_annotations: List[plt.Annotation] = []
 
         self.is_running: bool = False
-        self._last_frame_time: float = time.time()
+        self._last_draw: float = 0.0          # perf_counter() of the last redraw
+        self._draw_cost: float = 0.0          # seconds the last redraw took
         self._base_window_title: str = _WINDOW_TITLE
+        self._part_info: str = ""             # "P/N: … | S/N: …", shown in the window title
         self._last_timestamp: str = ""
 
         # Host hooks (all optional; set by e.g. TPI):
@@ -474,8 +477,9 @@ class XYPlotter:
         # is_channels_ready() -> bool drives the lamp's "DAQ Ready" vs.
         # "Out of Tol" state while idle.
         self.is_channels_ready: Optional[Callable[[], bool]] = None
-        # on_part_number_change(pn) fires when the operator edits P/N + Enter.
-        self.on_part_number_change: Optional[Callable[[str], None]] = None
+        # series_labels[series_id] names the test a series belongs to; it
+        # tags readings on the Pressure/Flow cards (e.g. "PG", "Leak").
+        self.series_labels: Dict[SeriesKey, str] = {}
 
         # Thread-safe queues
         self.data_queue:  queue.Queue[DataPoint] = queue.Queue()
@@ -555,7 +559,8 @@ class XYPlotter:
         self.live_point_flow, = self.flow_ax.plot([], [], marker="o", color=RED, markersize=5, zorder=10)
 
     def _build_header(self) -> None:
-        """Result text box, plot-loop timing readout, and P/N / S/N fields."""
+        """Result text box and plot-loop timing readout.  (P/N and S/N are
+        shown in the window title — see set_part_info.)"""
         # Result/info text, pinned to the upper-right corner of the axes
         self.part_text = self.ax.text(
             0.98, 0.95, "",
@@ -580,27 +585,6 @@ class XYPlotter:
                 verticalalignment="bottom", horizontalalignment="right", color=GREY,
             )
 
-        # S/N is plain text (set via preUUT()'s prompt); P/N is an editable
-        # TextBox so the operator can correct it without restarting.
-        self.sn_text = self.fig.text(
-            0.48, 0.95, "",
-            fontsize=8, family="monospace", fontweight="bold",
-            verticalalignment="center", horizontalalignment="left", color=INK,
-        )
-        _pin_text_above_left(self.fig, self.sn_text, self.ax, x_offset_px=410, gap_px=25)
-
-        ax_pn = self.fig.add_axes([0.36, 0.916, 0.14, 0.068])
-        self.pn_textbox = _SafeTextBox(ax_pn, "P/N: ", initial="")
-        self.pn_textbox.label.set_fontsize(8)
-        self.pn_textbox.label.set_color(GREY)
-        self.pn_textbox.text_disp.set_fontsize(8)
-        self.pn_textbox.text_disp.set_fontweight("bold")
-        _hide_frame(ax_pn)
-        self.pn_textbox.on_submit(self._on_pn_submit)
-        _pin_axes_above_left(
-            self.fig, ax_pn, self.ax, width_px=140, height_px=34, x_offset_px=260, gap_px=_ROW_GAP_PX,
-        )
-
     def _build_indicators(self) -> None:
         """Live Spool Pos./Pressure/Flow readouts.
 
@@ -611,6 +595,7 @@ class XYPlotter:
         figure's), so they never drift into the plot on short windows.
         """
         self._indicator_values: Dict[str, _SettableText] = {}
+        self._indicator_tags: Dict[str, Text] = {}       # source tag per card
         self._pressure_flow_text: Optional[_SettableText]
         if self._toolbar is not None:
             self._pressure_flow_text = _TkLabelText(
@@ -622,7 +607,7 @@ class XYPlotter:
             card_specs = _INDICATORS
 
         for i, (key, label, unit, color) in enumerate(card_specs):
-            card_ax, value_text = _draw_indicator_card(
+            card_ax, value_text, tag_text = _draw_indicator_card(
                 self.fig, [0.1, 0.9, 0.1, 0.05], label, unit, color
             )
             _pin_axes_above_left(
@@ -630,6 +615,7 @@ class XYPlotter:
                 x_offset_px=i * (_CARD_W_PX + _CARD_GAP_PX), gap_px=_ROW_GAP_PX,
             )
             self._indicator_values[key] = value_text
+            self._indicator_tags[key] = tag_text
 
         if self._pressure_flow_text is not None:
             ax_zero = self.fig.add_axes([0.1, 0.9, 0.05, 0.05])
@@ -693,32 +679,46 @@ class XYPlotter:
             self.data_queue.queue.clear()
 
     # ------------------------------------------------------------------
-    # FuncAnimation consumer (GUI thread)
+    # Timer-driven consumer (GUI thread)
     # ------------------------------------------------------------------
 
     def _start_animation(self) -> None:
-        self.anim = FuncAnimation(
-            self.fig,
-            self._update_plot,
-            interval=self._interval,
-            blit=False,
-            cache_frame_data=False,
-        )
+        self._timer = self.fig.canvas.new_timer(interval=self._interval)
+        self._timer.add_callback(self._update_plot)
+        self._timer.start()
 
-    def _update_plot(self, _frame) -> None:
-        """One animation frame.  Never raises: FuncAnimation stops calling a
-        callback forever once it raises, which silently freezes the plot."""
+    def wait(self, seconds: float) -> None:
+        """Let the GUI run for *seconds* (e.g. while a sweep streams in).
+        Unlike plt.pause, this does not force a redraw on every call;
+        redraws follow _redraw_if_needed's pacing."""
+        self.fig.canvas.start_event_loop(seconds)
+
+    def _update_plot(self, _frame=None) -> None:
+        """One timer tick.  Never raises: an exception escaping a GUI timer
+        callback can stop the timer, which silently freezes the plot."""
         try:
             self._update_plot_impl()
+            self._redraw_if_needed()
         except Exception as exc:
             print(f"[Plotter] _update_plot frame failed, skipping: {exc}")
-        # blit=False redraws the whole canvas each frame, so no artist list
-        # needs to be returned.
+
+    def _redraw_if_needed(self) -> None:
+        """Redraw the canvas only when something on it changed (the figure is
+        stale), and no sooner than _DRAW_HEADROOM × the last redraw's cost
+        after it — so an idle window costs nothing and a streaming one leaves
+        the GUI time to handle window moves and input between redraws."""
+        if not self.fig.stale:
+            return
+        now = time.perf_counter()
+        if now - self._last_draw < max(self._interval / 1000.0, _DRAW_HEADROOM * self._draw_cost):
+            return
+        if self._draw_cost:
+            self.timing_text.set_text(f"Plot Loop: {self._draw_cost * 1000:.1f} ms")
+        self._last_draw = now
+        self.fig.canvas.draw()
+        self._draw_cost = time.perf_counter() - now
 
     def _update_plot_impl(self) -> None:
-        now = time.time()
-        self.timing_text.set_text(f"Plot Loop: {(now - self._last_frame_time) * 1000:.1f} ms")
-        self._last_frame_time = now
         self._refresh_window_title()
 
         newest = self._drain_data_queue()
@@ -768,50 +768,64 @@ class XYPlotter:
             self.live_point_flow.set_data([x + dx], [y + dy])
             self.live_point_ax.set_data([], [])
             combined = f"{y:,.2f} gpm"
-        self._show_readings(x, flow, pressure, combined)
+        self._show_readings(x, flow, pressure, combined, source=self.series_labels.get(series_id, ""))
 
     def _poll_idle(self) -> None:
-        """Between sweeps: read the sensors directly and refresh the lamp.
+        """Between sweeps: refresh the lamp and, when the DAQ channels are
+        ready, show live sensor readings.  Without a ready DAQ the readouts
+        keep their last values (e.g. the end of the last sweep) instead of
+        showing a disconnected DAQ's zeros.
 
         Only runs while is_running is False so this never reads the same
         nidaqmx Task as the sweep thread.  Errors are logged and swallowed —
         see _update_plot for why nothing may escape a frame."""
         if not callable(self.idle_reader):
             return
+
+        ready = True                      # no readiness hook: assume the reader is live
+        if callable(self.is_channels_ready):
+            try:
+                ready = bool(self.is_channels_ready())
+            except Exception as exc:
+                print(f"[Plotter] is_channels_ready failed: {exc}")
+                ready = False
+            self.set_daq_status("DAQ Ready" if ready else "Out of Tol")
+        if not ready:
+            return
+
         try:
             x, flow, pressure = self.idle_reader()
         except Exception as exc:
             print(f"[Plotter] idle_reader failed, skipping this frame: {exc}")
         else:
-            self._show_readings(x, flow, pressure, f"{pressure:,.1f} psi · {flow:.2f} gpm")
+            self._show_readings(x, flow, pressure, f"{pressure:,.1f} psi · {flow:.2f} gpm",
+                                source="Live")
 
-        if callable(self.is_channels_ready):
-            ready = False
-            try:
-                ready = self.is_channels_ready()
-            except Exception as exc:
-                print(f"[Plotter] is_channels_ready failed: {exc}")
-            self.set_daq_status("DAQ Ready" if ready else "Out of Tol")
-
-    def _show_readings(self, x: float, flow: float, pressure: float, combined: str) -> None:
+    def _show_readings(self, x: float, flow: float, pressure: float, combined: str,
+                       source: str = "") -> None:
         """Write Spool Pos., plus either the combined Pressure/Flow toolbar
-        readout (*combined*) or the separate Pressure and Flow cards."""
+        readout (*combined*) or the separate Pressure and Flow cards, each
+        tagged with *source* (the test, or "Live").  A NaN reading means "not
+        measured": that card keeps its last value and tag."""
         self._indicator_values["spool"].set_text(f"{x:.3f}")
         if self._pressure_flow_text is not None:
             self._pressure_flow_text.set_text(combined)
-        else:
-            self._indicator_values["pressure"].set_text(f"{pressure:.1f}")
-            self._indicator_values["flow"].set_text(f"{flow:.3f}")
+            return
+        for key, value, fmt in (("pressure", pressure, "{:.1f}"), ("flow", flow, "{:.3f}")):
+            if value == value:            # not NaN
+                self._indicator_values[key].set_text(fmt.format(value))
+                self._indicator_tags[key].set_text(source)
 
     def _refresh_window_title(self, force: bool = False) -> None:
-        """Show "<base title> | <timestamp>"; only touches the window when the
-        second changes (or *force*)."""
+        """Show "<base title> | P/N: … | S/N: … | <timestamp>"; only touches
+        the window when the second changes (or *force*)."""
         timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
         if not force and timestamp == self._last_timestamp:
             return
         self._last_timestamp = timestamp
         if self.fig.canvas.manager is not None:
-            self.fig.canvas.manager.set_window_title(f"{self._base_window_title} | {timestamp}")
+            parts = (self._base_window_title, self._part_info, timestamp)
+            self.fig.canvas.manager.set_window_title(" | ".join(p for p in parts if p))
 
     def _ensure_series(self, series_id: SeriesKey) -> None:
         """Create series_data entry and a blank Line2D on first encounter."""
@@ -838,11 +852,12 @@ class XYPlotter:
         self.event_queue.put({"cmd": "START"})
 
     def stop(self) -> None:
-        """Pause data acquisition without resetting state."""
+        """Pause data acquisition without resetting state (the readouts keep
+        their last values)."""
         self.is_running = False
         self.abort_event.set()
         self._paint_run_button("Start", fill=GREEN, text_color=WHITE)
-        self._reset_live_readouts()
+        self._clear_live_markers()
         self.event_queue.put({"cmd": "STOP"})
 
     def set_idle(self) -> None:
@@ -1116,10 +1131,9 @@ class XYPlotter:
         self._refresh_window_title(force=True)
 
     def set_part_info(self, part_number: str, serial_number: str) -> None:
-        """Show the part/serial number at the top of the graph."""
-        if self.pn_textbox.text != part_number:
-            self.pn_textbox.set_val(part_number)
-        self.sn_text.set_text(f"S/N: {serial_number or '—'}")
+        """Show the part/serial number in the window title."""
+        self._part_info = f"P/N: {part_number or '—'} | S/N: {serial_number or '—'}"
+        self._refresh_window_title(force=True)
 
     def set_daq_status(self, status: str) -> None:
         """Switch the toolbar's panel lamp to one of "Acquiring", "DAQ Ready",
@@ -1136,7 +1150,8 @@ class XYPlotter:
 
     def _leave_running(self, *, button_enabled: bool) -> None:
         """Drop out of the running state, showing "Start" either enabled
-        (green) or disabled (greyed out), and clear the live readouts."""
+        (green) or disabled (greyed out).  The live markers are cleared; the
+        readouts hold their last values until live readings or a new run."""
         self.is_running = False
         self.btn_run.set_active(button_enabled)
         if button_enabled:
@@ -1144,21 +1159,21 @@ class XYPlotter:
         else:
             self._paint_run_button("Start", fill=PANEL, text_color=GREY)
         self.fig.canvas.draw_idle()
-        self._reset_live_readouts()
+        self._clear_live_markers()
+
+    def _clear_live_markers(self) -> None:
+        self.live_point_ax.set_data([], [])
+        self.live_point_flow.set_data([], [])
 
     def _reset_live_readouts(self) -> None:
         """Clear the live-point markers and the Spool/Pressure/Flow readouts."""
-        self.live_point_ax.set_data([], [])
-        self.live_point_flow.set_data([], [])
+        self._clear_live_markers()
         for value_text in self._indicator_values.values():
             value_text.set_text("--")
+        for tag_text in self._indicator_tags.values():
+            tag_text.set_text("")
         if self._pressure_flow_text is not None:
             self._pressure_flow_text.set_text("--")
-
-    def _on_pn_submit(self, text: str) -> None:
-        """Notify the host (e.g. TPI) when the operator edits P/N and presses Enter."""
-        if callable(self.on_part_number_change):
-            self.on_part_number_change(text.strip())
 
     def _toggle_run(self, _event) -> None:
         if self.is_running:
@@ -1181,8 +1196,7 @@ class XYPlotter:
         self.abort_event.set()
         self.event_queue.put({"cmd": "EXIT"})
         self.is_running = False
-        if getattr(self.anim, "event_source", None) is not None:
-            self.anim.event_source.stop()
+        self._timer.stop()
 
     def _on_key(self, event) -> None:
         key = str(getattr(event, "key", "") or "").lower()

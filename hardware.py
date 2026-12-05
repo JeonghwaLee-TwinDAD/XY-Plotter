@@ -304,10 +304,12 @@ class HardwareInterface:
                 for x, y in samples:
                     if abort_event.is_set():
                         break
+                    # The CSV holds only the plotted channel; the other is
+                    # unknown (NaN), so the readouts keep its last value.
                     if mode in ("PG", "NoLoad"):
-                        pressure, flow = y, 0.0
+                        pressure, flow = y, float("nan")
                     else:
-                        flow, pressure = y, 0.0
+                        flow, pressure = y, float("nan")
                     data_queue.put((test_id, float(x), float(y), float(flow), float(pressure)))
                     time.sleep(_SIM_CSV_STEP_DELAY)
                 print(f"[Hardware] Sweep for {mode} complete.")
