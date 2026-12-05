@@ -112,18 +112,23 @@ class HardwareInterface:
             self.daq_task = None
             return
 
-        self.is_connected = True
+        self.disconnect_daq(quiet=True)          # never leave an earlier task open
+
         try:
-            self.daq_task = nidaqmx.Task("FlowGrindDAQ")
+            # Keep the task on self from the moment it exists, so the one
+            # close routine (disconnect_daq) also releases a half-built task —
+            # otherwise nidaqmx keeps its resources reserved and warns
+            # (DaqResourceWarning) when the object is freed.
+            self.daq_task = task = nidaqmx.Task("FlowGrindDAQ")
 
             # ai0 = Position | ai1 = Flow | ai2 = Pressure — aliased so the
             # task's channels read back by name, matching NI MAX.
             for ai_line, alias in (("ai0", "Position"), ("ai1", "Flow"), ("ai2", "Pressure")):
-                self.daq_task.ai_channels.add_ai_voltage_chan(
+                task.ai_channels.add_ai_voltage_chan(
                     f"{DAQ_DEVICE}/{ai_line}", name_to_assign_to_channel=alias,
                     min_val=-10.0, max_val=10.0,
                 )
-            self.daq_task.timing.cfg_samp_clk_timing(
+            task.timing.cfg_samp_clk_timing(
                 rate=SAMPLE_RATE,
                 sample_mode=AcquisitionType.CONTINUOUS,
                 # Buffer sized for ~30s, not just one read chunk: when
@@ -133,26 +138,35 @@ class HardwareInterface:
                 # which would otherwise leave idle reads broken afterward.
                 samps_per_chan=SAMPLE_RATE * 30,
             )
-            self.daq_task.start()
-            print("[Hardware] DAQ task started — Position, Flow, Pressure (Dev1/ai0:2).")
-
-        except nidaqmx.DaqError as e:
+            task.start()
+        except nidaqmx.errors.Error as e:     # DaqError, or DaqNotFoundError (no driver)
             print(f"[Hardware] DAQmx task failed to start: {e}")
-            self.daq_task = None
+            self.disconnect_daq(quiet=True)
+            print("[Hardware] DAQ NOT connected — live readings unavailable "
+                  f"(check DAQ_DEVICE = {DAQ_DEVICE!r} against NI MAX).")
+            return
 
+        self.is_connected = True
+        print(f"[Hardware] DAQ task started — Position, Flow, Pressure ({DAQ_DEVICE}/ai0:2).")
         print("[Hardware] Connected to Test Stand DAQ/PLC.")
 
-    def disconnect_daq(self) -> None:
-        """Safely stop and close the DAQ task."""
+    def disconnect_daq(self, quiet: bool = False) -> None:
+        """Stop and close the DAQ task.  Safe to call more than once; the
+        task is always closed even if stopping it fails."""
         self.is_connected = False
-        if self.daq_task is not None:
+        task, self.daq_task = self.daq_task, None
+        if task is not None:
             try:
-                self.daq_task.stop()
-            except nidaqmx.DaqError:
+                task.stop()
+            except nidaqmx.errors.Error:
                 pass
-            self.daq_task.close()
-            self.daq_task = None
-        print("[Hardware] Disconnected from Test Stand.")
+            finally:
+                try:
+                    task.close()
+                except nidaqmx.errors.Error as e:
+                    print(f"[Hardware] DAQ task close failed: {e}")
+        if not quiet:
+            print("[Hardware] Disconnected from Test Stand.")
 
     # ------------------------------------------------------------------
     # Sensor reads

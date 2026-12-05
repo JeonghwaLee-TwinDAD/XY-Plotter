@@ -22,8 +22,9 @@ from config import (
     LAB_DISPLACEMENT_MAX,
     LAB_DISPLACEMENT_MIN,
     LAP_CONDITION,
-    LAP_ZERO_MIN_POINTS,
-    LAP_ZERO_WINDOW,
+    LAP_FIT_BAND,
+    LAP_STEP_MIN_POINTS,
+    LAP_STEP_WINDOW,
     LEAKAGE_MAX,
     NO_LOAD_DRIFT_MAX,
     NO_LOAD_DRIFT_MIN,
@@ -67,10 +68,11 @@ class LapResult(AnalysisResult):
 
 
 def _lap_roi_polygon(sign: float, level: float = 0.0) -> Path:
-    """Return the flow-axis ROI polygon for the band 10–30 % of FLOW_LIMIT
-    above (sign=+1) or below (sign=-1) the flow *level*."""
-    lo = level + sign * FLOW_LIMIT * 0.1
-    hi = level + sign * FLOW_LIMIT * 0.3
+    """Return the flow-axis ROI polygon for the LAP_FIT_BAND fraction of
+    FLOW_LIMIT above (sign=+1) or below (sign=-1) the flow *level*."""
+    near, far = LAP_FIT_BAND
+    lo = level + sign * FLOW_LIMIT * near
+    hi = level + sign * FLOW_LIMIT * far
     if sign < 0:
         lo, hi = hi, lo       # ensure lo < hi regardless of sign
     verts = np.array([
@@ -100,6 +102,12 @@ def _fit_regression(pts: np.ndarray, level: float = 0.0) -> Optional[LapRegressi
     )
 
 
+def _fit_band(data_xy: np.ndarray, sign: float, level: float = 0.0) -> Optional[LapRegression]:
+    """Fit the points in the band above (sign=+1) / below (sign=-1) flow
+    *level* and find where the line meets that level."""
+    return _fit_regression(data_xy[_lap_roi_polygon(sign, level).contains_points(data_xy)], level)
+
+
 def analyse_lap(data_xy: np.ndarray) -> LapResult:
     """
     Compute lap regression for upper and lower flow bands.
@@ -110,19 +118,13 @@ def analyse_lap(data_xy: np.ndarray) -> LapResult:
     Returns:
         LapResult with optional ``up`` and ``down`` LapRegression objects.
     """
-    up_mask   = _lap_roi_polygon(+1).contains_points(data_xy)
-    down_mask = _lap_roi_polygon(-1).contains_points(data_xy)
-
-    up_reg   = _fit_regression(data_xy[up_mask])
-    down_reg = _fit_regression(data_xy[down_mask])
-
-    return LapResult(up=up_reg, down=down_reg)
+    return LapResult(up=_fit_band(data_xy, +1), down=_fit_band(data_xy, -1))
 
 
 def lap_step_flow(
     data_xy: np.ndarray,
-    window: float = LAP_ZERO_WINDOW,
-    min_points: int = LAP_ZERO_MIN_POINTS,
+    window: float = LAP_STEP_WINDOW,
+    min_points: int = LAP_STEP_MIN_POINTS,
 ) -> Optional[float]:
     """
     Flow of a lap sweep's flat (lapped) step.
@@ -154,24 +156,32 @@ class StepLapResult(AnalysisResult):
     x_pos_edge: float = 0.0                 # edge on the positive-displacement side (x units)
     x_neg_edge: float = 0.0                 # edge on the negative-displacement side (x units)
     lap_raw:  float = 0.0                   # x_pos_edge - x_neg_edge (x units); > 0 overlap
-    lap_inch: float = 0.0
 
     @property
     def measured(self) -> bool:
         return self.up is not None and self.down is not None and self.step_flow is not None
 
+    @property
+    def lap_inch(self) -> float:
+        return self.lap_raw * SCALE_FACTOR["X"]
+
+    @property
+    def lap_text(self) -> str:
+        """E.g. "0.0061 in O/L" (O/L = overlap, U/L = underlap)."""
+        return f"{abs(self.lap_inch):.3g} in {'O/L' if self.lap_raw >= 0 else 'U/L'}"
+
 
 def analyse_lap_at_step(
     data_xy: np.ndarray,
-    window: float = LAP_ZERO_WINDOW,
-    min_points: int = LAP_ZERO_MIN_POINTS,
+    window: float = LAP_STEP_WINDOW,
+    min_points: int = LAP_STEP_MIN_POINTS,
 ) -> StepLapResult:
     """
     Lap of one 3-way control port, read along the flat step (chart method).
 
     The step flow is the median flow within ``|x| <= window``.  Each tangent
-    is a linear fit to the points 10–30 % of FLOW_LIMIT above / below the
-    step, and its edge is where it meets the step line.
+    is a linear fit to the points in LAP_FIT_BAND above / below the step,
+    and its edge is where it meets the step line.
     """
     step = lap_step_flow(data_xy, window, min_points)
     if step is None:
@@ -179,8 +189,7 @@ def analyse_lap_at_step(
             summary_text=f"no flat step within ±{window:g} of x = 0", passed=False,
         )
 
-    up   = _fit_regression(data_xy[_lap_roi_polygon(+1, step).contains_points(data_xy)], step)
-    down = _fit_regression(data_xy[_lap_roi_polygon(-1, step).contains_points(data_xy)], step)
+    up, down = _fit_band(data_xy, +1, step), _fit_band(data_xy, -1, step)
     if up is None or down is None:
         return StepLapResult(
             step_flow=step, up=up, down=down,
@@ -191,11 +200,10 @@ def analyse_lap_at_step(
     # positive-displacement edge.  Falling curve: the tangent below it is.
     rising = (up.slope + down.slope) > 0
     pos, neg = (up, down) if rising else (down, up)
-    lap_raw = pos.x_intercept_raw - neg.x_intercept_raw
     return StepLapResult(
         step_flow=step, up=up, down=down,
         x_pos_edge=pos.x_intercept_raw, x_neg_edge=neg.x_intercept_raw,
-        lap_raw=lap_raw, lap_inch=lap_raw * SCALE_FACTOR["X"],
+        lap_raw=pos.x_intercept_raw - neg.x_intercept_raw,
     )
 
 
@@ -203,29 +211,19 @@ def describe_step_lap(port: str, r: StepLapResult) -> str:
     """One results-box line, e.g. "C1 (AB) Lap: 0.0061 in O/L @ step -0.50 gpm"."""
     if not r.measured:
         return f"{port} Lap: not measured ({r.summary_text})"
-    kind = "O/L" if r.lap_raw >= 0 else "U/L"
-    return f"{port} Lap: {abs(r.lap_inch):.3g} in {kind} @ step {r.step_flow:+.2f} gpm"
+    return f"{port} Lap: {r.lap_text} @ step {r.step_flow:+.2f} gpm"
 
 
-@dataclass
-class ThreeWaySummary(AnalysisResult):
-    lap_c1_inch: Optional[float] = None     # signed; > 0 overlap
-    lap_c2_inch: Optional[float] = None
-
-
-def summarise_3way(c1: Optional[StepLapResult], c2: Optional[StepLapResult]) -> ThreeWaySummary:
-    """Results-box text for both 3-way ports (C1 = AB sweep, C2 = CD sweep)."""
+def summarise_3way(results: Dict[str, Optional[StepLapResult]]) -> str:
+    """Results-box text for all 3-way ports, in order: {port name: result,
+    or None if that port's sweep has not run}."""
     lines = [
         f"Lap Condition: {LAP_CONDITION:g} Overlap",
         f"X Scale: {SCALE_FACTOR['X']:g} in/rev, Y Scale: {SCALE_FACTOR['Y']:g} gpm/Hz",
     ]
-    for port, r in (("C1 (AB)", c1), ("C2 (CD)", c2)):
+    for port, r in results.items():
         lines.append(describe_step_lap(port, r) if r is not None else f"{port} Lap: not run")
-    return ThreeWaySummary(
-        summary_text="\n".join(lines),
-        lap_c1_inch=c1.lap_inch if c1 is not None and c1.measured else None,
-        lap_c2_inch=c2.lap_inch if c2 is not None and c2.measured else None,
-    )
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -377,12 +375,26 @@ class LeakageResult(AnalysisResult):
     max_leak: float = 0.0
     x_peak: float = 0.0
     y_peak: float = 0.0
+    y_min:  float = 0.0        # lowest flow: the leakage reference level (see leak_baseline)
+
+
+def _leak_points(data_xy: np.ndarray) -> np.ndarray:
+    """Samples within the spool stroke, or all samples if none are."""
+    in_stroke = (data_xy[:, 0] >= -STROKE) & (data_xy[:, 0] <= STROKE)
+    return data_xy[in_stroke] if in_stroke.any() else data_xy
+
+
+def leak_baseline(data_xy: Optional[np.ndarray]) -> Optional[float]:
+    """Lowest flow of a leakage sweep within the stroke — the level the
+    leakage (peak − lowest) is measured from.  None without data."""
+    if data_xy is None or len(data_xy) == 0:
+        return None
+    return float(np.min(_leak_points(data_xy)[:, 1]))
 
 
 def analyse_leakage(data_xy: np.ndarray) -> LeakageResult:
     """Compute peak-to-peak leakage flow over the spool stroke range."""
-    valid = (data_xy[:, 0] >= -STROKE) & (data_xy[:, 0] <= STROKE)
-    pts   = data_xy[valid] if valid.any() else data_xy
+    pts = _leak_points(data_xy)
 
     if len(pts) == 0:
         return LeakageResult(summary_text="Max Leakage: FAIL (No valid data)", passed=False)
@@ -398,5 +410,5 @@ def analyse_leakage(data_xy: np.ndarray) -> LeakageResult:
 
     return LeakageResult(
         summary_text=text, passed=passed,
-        max_leak=leak, x_peak=x_peak, y_peak=max_y,
+        max_leak=leak, x_peak=x_peak, y_peak=max_y, y_min=min_y,
     )

@@ -19,17 +19,21 @@ from tpi import TPI
 def main() -> None:
     tpi = TPI()
 
-    tpi.startup()
-    tpi.preUUT()
+    try:
+        tpi.startup()
+        tpi.preUUT()
 
-    # Tests will be triggered when the operator clicks Start.
-    plt.show()
-
-    # ---------------------------------------------------------------
-    # Teardown
-    # ---------------------------------------------------------------
-    # Note: tpi.postUUT() is triggered automatically when the operator
-    # closes the window, handled by TPI._on_window_close.
+        # Tests will be triggered when the operator clicks Start.
+        plt.show()
+    finally:
+        # -----------------------------------------------------------
+        # Teardown
+        # -----------------------------------------------------------
+        # tpi.postUUT() normally runs when the operator closes the window
+        # (TPI._on_window_close) and closes the DAQ task.  This also closes
+        # it on any other exit — e.g. Ctrl+C at the serial-number prompt or
+        # an error — so NI-DAQmx resources are never left reserved.
+        tpi.release(quiet=True)
 
 
 if __name__ == "__main__":

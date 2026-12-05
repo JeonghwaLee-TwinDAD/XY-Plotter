@@ -7,7 +7,7 @@ Edit this file to adapt the system to a new part number or test stand.
 """
 
 from dataclasses import dataclass
-from typing import Dict
+from typing import Dict, Tuple
 
 
 # ---------------------------------------------------------------------------
@@ -47,6 +47,10 @@ NO_LOAD_DRIFT_MAX:      float = 850.0    # psi
 NO_LOAD_DRIFT_MIN:      float = 150.0    # psi
 
 LEAKAGE_MAX:            float = 0.04     # gpm
+# Draw the leakage sweep shifted so its lowest point within the stroke sits on
+# 0 gpm; the peak then reads the leakage (peak − lowest) on the flow axis.
+# Display only — the result and the logged data use the measured flow.
+LEAK_DISPLAY_ZERO:      bool  = True
 
 PRESSURE_GAIN_MIN:      float = 300.0    # psi/inch
 PRESSURE_GAIN_X_SCALE:  float = 0.05     # encoder counts → thou (PG test only)
@@ -58,22 +62,27 @@ SUPPLY_PRESSURE_TOLERANCE: float = 25.0  # psi
 
 
 # ---------------------------------------------------------------------------
-# 3-way lap (chart method) and display shift
-# Each 3-way port (C1 = AB sweep, C2 = CD sweep) is read like the flow-grind
-# charts: a reference line through the curve's flat lapped step, a tangent
-# fitted to the sloped side 10–30 % of FLOW_LIMIT above and below the step,
-# and the lap = distance between the tangents along the step line
-# (positive-side edge minus negative-side edge: > 0 overlap, < 0 underlap).
-# The step flow is the median flow of samples with |x| <= LAP_ZERO_WINDOW.
+# Lap fits (3-way and 4-way)
+# Each lap tangent is a linear fit to the points LAP_FIT_BAND (fractions of
+# FLOW_LIMIT) above / below the reference flow: 0 gpm for the 4-way lap, the
+# flat step for the 3-way lap.
 #
-# After the lap is computed on the raw profile, sweeps in LAP_SHIFT_MODES are
-# moved in X and Y for display — with their step line, tangents, edge
+# 3-way lap (chart method): each port (C1 = AB sweep, C2 = CD sweep) is read
+# like the flow-grind charts — a reference line through the curve's flat
+# lapped step, a tangent on the sloped side above and below it, and the lap =
+# distance between the tangents along the step line (positive-side edge
+# minus negative-side edge: > 0 overlap, < 0 underlap).  The step flow is the
+# median flow of samples with |x| <= LAP_STEP_WINDOW.
+#
+# LAP_DISPLAY_SHIFT: after the lap is computed on the raw profile, each 3-way
+# sweep is drawn moved in X and Y — with its step line, tangents, edge
 # markers and lap label — so the red (down) edge on the step line lands on
 # (0, 0):   dx = -(red edge x),   dy = -(step flow).   Results don't change.
 # ---------------------------------------------------------------------------
-LAP_SHIFT_MODES = ("3way-C1", "3way-C2")      # 3-way AB and CD
-LAP_ZERO_WINDOW:     float = 1.0   # half-width around x = 0 used to find the flat step, x-axis units
-LAP_ZERO_MIN_POINTS: int   = 3     # fewer samples in the window → step not found, lap not measured
+LAP_FIT_BAND: Tuple[float, float] = (0.1, 0.3)
+LAP_STEP_WINDOW:     float = 1.0   # half-width around x = 0 used to find the flat step, x-axis units
+LAP_STEP_MIN_POINTS: int   = 3     # fewer samples in the window → step not found, lap not measured
+LAP_DISPLAY_SHIFT:   bool  = True
 
 
 # ---------------------------------------------------------------------------

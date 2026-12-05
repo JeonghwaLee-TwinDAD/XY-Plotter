@@ -15,7 +15,7 @@ public API exclusively (get_series_xy, add_overlay_series, add_annotation).
 
 from __future__ import annotations
 
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -23,7 +23,8 @@ from matplotlib.widgets import Button
 
 import analysis as an
 from config import (
-    LAP_SHIFT_MODES,
+    LAP_DISPLAY_SHIFT,
+    LEAK_DISPLAY_ZERO,
     PART_NUMBER,
     SUPPLY_PRESSURE,
     TEST_SEQUENCE,
@@ -53,9 +54,16 @@ from plotter import (
 from hardware import HardwareInterface
 
 
-# 3-way lap test modes -> control port shown in the results box.
-_THREE_WAY_PORTS: Dict[str, str] = {"3way-C1": "C1 (AB)", "3way-C2": "C2 (CD)"}
+# 3-way lap test modes -> (control port, sweep), shown as e.g. "C1 (AB)".
+_THREE_WAY_PORTS: Dict[str, Tuple[str, str]] = {"3way-C1": ("C1", "AB"), "3way-C2": ("C2", "CD")}
 _STEP_LINE_EXTRA = 1.0   # x-units the 3-way step line extends past each edge
+# The two sides of a lap curve: (overlay name, color, marker).
+_LAP_SIDES = (("up", BLUE, "o"), ("down", RED, "s"))
+
+
+def _port_name(mode: str) -> str:
+    port, sweep = _THREE_WAY_PORTS[mode]
+    return f"{port} ({sweep})"
 
 
 # ---------------------------------------------------------------------------
@@ -111,7 +119,6 @@ class TPI:
         self.supply_press: float = SUPPLY_PRESSURE
         self.part_number: str   = PART_NUMBER   # editable via the plotter's P/N field
         self.serial_number: str  = ""           # set by operator before postUUT()
-        self._x_intercepts: Dict[str, float]    = {}   # 4-way lap intercepts, inches
         self._step_laps: Dict[str, an.StepLapResult] = {}   # 3-way lap per mode (C1, C2)
         self._is_executing: bool                 = False
         self._test_selector: Optional[CycleButton] = None
@@ -194,7 +201,6 @@ class TPI:
 
         self.plotter.clear()
         self._result_text = ""
-        self._x_intercepts.clear()
         self._step_laps.clear()
         self.plotter.part_text.set_text("")
 
@@ -243,23 +249,35 @@ class TPI:
         try:
             title = f"{cfg.title} | Test Stand: {TEST_STAND_NUMBER}"
             self.plotter.set_window_title(title)
+            self._prepare_display(test_id, cfg.mode)
             self._acquire(test_id, cfg.mode)
             if self.plotter.is_running:
-                # Lap results come from the raw profile; the shift is display-only.
                 self._analyse_and_annotate(test_id, cfg.mode)
-                if cfg.mode in LAP_SHIFT_MODES:
-                    self._shift_lap_profile(test_id, cfg.mode)
         finally:
             self._is_executing = False
 
     def postUUT(self) -> None:
         """Post-test teardown: save data, prompt operator, release fixture."""
-        DataLogger().save(
-            series_data=self.plotter.series_data,
-            part_number=self.part_number,
-            serial_number=self.serial_number,
-        )
-        self.hw.disconnect_daq()
+        try:
+            DataLogger().save(
+                series_data=self.plotter.series_data,
+                part_number=self.part_number,
+                serial_number=self.serial_number,
+            )
+        finally:
+            # Release the DAQ even if saving the datalog fails.
+            self.release()
+
+    def release(self, quiet: bool = False) -> None:
+        """Release the test-stand hardware (DAQ task).  Safe to call again."""
+        self.hw.disconnect_daq(quiet=quiet)
+
+    def _prepare_display(self, test_id: int, mode: str) -> None:
+        """Per-mode display setup before the sweep starts."""
+        if mode == "Leak" and LEAK_DISPLAY_ZERO:
+            # Draw the leakage live with its lowest in-stroke point on 0 gpm
+            # (the same baseline analyse_leakage measures from).
+            self.plotter.zero_series_live(test_id, an.leak_baseline)
 
     # ------------------------------------------------------------------
     # Acquisition
@@ -274,29 +292,6 @@ class TPI:
             if not self.plotter.is_running or self.plotter.abort_event.is_set():
                 break
             plt.pause(0.01)
-
-    def _shift_lap_profile(self, test_id: int, mode: str) -> None:
-        """
-        After the 3-way lap analysis (done on the raw profile), move the
-        sweep in X and Y so its red (down) edge on the step line lands on
-        (0, 0).  The step line, tangents, edge markers and lap label move
-        with it; the lap results are not changed.
-        """
-        r = self._step_laps.get(mode)
-        if r is None or not r.measured:
-            print(f"[TPI] {mode}: lap not measured; profile left unshifted.")
-            return
-
-        dx, dy = -r.down.x_intercept_raw, -r.step_flow
-        for key in (test_id, f"step_{test_id}",
-                    *(f"{kind}_{direction}_{test_id}"
-                      for kind in ("mask", "fit", "int")
-                      for direction in ("up", "down"))):
-            self.plotter.shift_series(key, dx, dy)
-        self.plotter.shift_annotations(test_id, dx, dy)
-        self.plotter.arrange_annotations()
-        print(f"[TPI] {mode}: profile shifted by ({dx:+.3f}, {dy:+.3f}) for display "
-              f"(lap results use the raw profile).")
 
     def _annotate(self, ann: plt.Annotation, test_id: int) -> None:
         """Tag a freshly-created annotation with its series and register it."""
@@ -315,8 +310,11 @@ class TPI:
 
         result_text = ""
 
-        if mode in ("3way-C1", "3way-C2", "4wayLap"):
-            result_text = self._handle_lap(test_id, mode, data_xy)
+        if mode in _THREE_WAY_PORTS:
+            result_text = self._handle_lap_3way(test_id, mode, data_xy)
+
+        elif mode == "4wayLap":
+            result_text = self._handle_lap_4way(test_id, data_xy)
 
         elif mode == "NoLoad":
             result_text = self._handle_no_load(test_id, data_xy)
@@ -349,7 +347,7 @@ class TPI:
         )
         self.plotter.add_overlay_series(
             f"mask_{direction}_{test_id}",
-            pts[:, 0].tolist(), pts[:, 1].tolist(), line,
+            pts[:, 0].tolist(), pts[:, 1].tolist(), line, owner=test_id,
         )
 
         m, b   = reg.slope, reg.intercept
@@ -359,58 +357,47 @@ class TPI:
         fit_line, = ax.plot(x_vals, y_vals, color=INK, linestyle="--")
         self.plotter.add_overlay_series(
             f"fit_{direction}_{test_id}",
-            x_vals.tolist(), y_vals.tolist(), fit_line,
+            x_vals.tolist(), y_vals.tolist(), fit_line, owner=test_id,
         )
 
         pt, = ax.plot([x_int], [level], marker=marker, color=color, markersize=6, linestyle="None")
         self.plotter.add_overlay_series(
-            f"int_{direction}_{test_id}", [x_int], [float(level)], pt,
+            f"int_{direction}_{test_id}", [x_int], [float(level)], pt, owner=test_id,
         )
 
-    def _handle_lap(self, test_id: int, mode: str, data_xy: np.ndarray) -> str:
-        if mode in _THREE_WAY_PORTS:
-            return self._handle_lap_3way(test_id, mode, data_xy)
-
+    def _handle_lap_4way(self, test_id: int, data_xy: np.ndarray) -> str:
         result = an.analyse_lap(data_xy)
-
-        for direction, reg, color, marker in (
-            ("up",   result.up,   BLUE, "o"),
-            ("down", result.down, RED,  "s"),
-        ):
+        intercepts: Dict[str, float] = {}       # "<test_id>_up/down" -> inches
+        for (direction, color, marker), reg in zip(_LAP_SIDES, (result.up, result.down)):
             if reg is None:
                 continue
             self._draw_lap_side(test_id, direction, reg, color, marker, level=0)
-            # Store scaled intercept for cross-sweep calculations
-            self._x_intercepts[f"{test_id}_{direction}"] = reg.x_intercept_inch
+            intercepts[f"{test_id}_{direction}"] = reg.x_intercept_inch
 
-        if mode == "4wayLap":
-            if {"2_up", "2_down"}.issubset(self._x_intercepts):
-                summary = an.summarise_4way(self._x_intercepts)
-                ann = self.plotter.flow_ax.annotate(
-                    f"4Way Lap Distance: {summary.distance:.3g} in",
-                    xy=(summary.mid_x_raw, 0), xytext=(-60, 85),
-                    textcoords="offset points", ha="center", va="bottom", color=INK,
-                    arrowprops=dict(arrowstyle="->", color=INK),
-                )
-                self._annotate(ann, test_id)
-                return summary.summary_text
-
-        return ""
+        if not {"2_up", "2_down"}.issubset(intercepts):
+            return ""
+        summary = an.summarise_4way(intercepts)
+        ann = self.plotter.flow_ax.annotate(
+            f"4Way Lap Distance: {summary.distance:.3g} in",
+            xy=(summary.mid_x_raw, 0), xytext=(-60, 85),
+            textcoords="offset points", ha="center", va="bottom", color=INK,
+            arrowprops=dict(arrowstyle="->", color=INK),
+        )
+        self._annotate(ann, test_id)
+        return summary.summary_text
 
     def _handle_lap_3way(self, test_id: int, mode: str, data_xy: np.ndarray) -> str:
         """
         One 3-way control port, read the way the flow-grind charts are:
         a reference line through the flat step, a tangent along each sloped
         side, and the lap measured between the tangents along the step line.
+        With LAP_DISPLAY_SHIFT the port is then drawn moved so its red (down)
+        edge on the step line lands on (0, 0); the result is unchanged.
         """
-        port = _THREE_WAY_PORTS[mode]
         r = an.analyse_lap_at_step(data_xy)
         self._step_laps[mode] = r
 
-        for direction, reg, color, marker in (
-            ("up",   r.up,   BLUE, "o"),
-            ("down", r.down, RED,  "s"),
-        ):
+        for (direction, color, marker), reg in zip(_LAP_SIDES, (r.up, r.down)):
             if reg is not None:
                 self._draw_lap_side(test_id, direction, reg, color, marker, level=r.step_flow)
 
@@ -420,13 +407,12 @@ class TPI:
             xs = [lo - _STEP_LINE_EXTRA, hi + _STEP_LINE_EXTRA]
             ys = [r.step_flow, r.step_flow]
             step_line, = ax.plot(xs, ys, color=INK, linewidth=1.2)
-            self.plotter.add_overlay_series(f"step_{test_id}", xs, ys, step_line)
+            self.plotter.add_overlay_series(f"step_{test_id}", xs, ys, step_line, owner=test_id)
 
             # C1 label above the step, C2 below, so the two never start stacked.
             above = mode == "3way-C1"
-            kind = "O/L" if r.lap_raw >= 0 else "U/L"
             ann = ax.annotate(
-                f"{port.split()[0]} Lap: {abs(r.lap_inch):.3g} in {kind}",
+                f"{_THREE_WAY_PORTS[mode][0]} Lap: {r.lap_text}",
                 xy=((lo + hi) / 2, r.step_flow),
                 xytext=(0, 70 if above else -70), textcoords="offset points",
                 ha="center", va="bottom" if above else "top", color=INK,
@@ -434,21 +420,26 @@ class TPI:
             )
             self._annotate(ann, test_id)
 
+            if LAP_DISPLAY_SHIFT:
+                dx, dy = -r.down.x_intercept_raw, -r.step_flow
+                self.plotter.set_display_offset(test_id, dx, dy)
+                print(f"[TPI] {mode}: profile shifted by ({dx:+.3f}, {dy:+.3f}) for display "
+                      f"(lap results use the raw profile).")
+
         if mode == "3way-C2":
-            return an.summarise_3way(self._step_laps.get("3way-C1"), r).summary_text
-        return an.describe_step_lap(port, r)
+            return an.summarise_3way({_port_name(m): self._step_laps.get(m) for m in _THREE_WAY_PORTS})
+        return an.describe_step_lap(_port_name(mode), r)
 
     def _handle_no_load(self, test_id: int, data_xy: np.ndarray) -> str:
         r = an.analyse_no_load(data_xy, self.supply_press)
 
-        for label, x, y, color, dx, dy in (
+        # (label, anchor x, anchor y, color, label offset in points, text alignment)
+        for label, x, y, color, dx, dy, ha in (
             (f"Max. No Load Drift: {int(r.max_pressure)} psi, {'PASS' if r.max_passed else 'FAIL'}",
-             r.x_max, r.max_pressure - self.supply_press * 0.5, RED, -70, -60),
+             r.x_max, r.max_pressure - self.supply_press * 0.5, RED, 35, -45, "left"),
             (f"Min. No Load Drift: {int(r.min_pressure)} psi, {'PASS' if r.min_passed else 'FAIL'}",
-             r.x_min, r.min_pressure - self.supply_press * 0.5, BLUE, -80, -20),
+             r.x_min, r.min_pressure - self.supply_press * 0.5, BLUE, 30, -60, "center"),  # toward A
         ):
-            ha = "left" if dx > 0 else "right"
-
             ann = self.plotter.ax.annotate(
                 label, xy=(x, y), xytext=(dx, dy),
                 textcoords="offset points", ha=ha,
@@ -475,8 +466,8 @@ class TPI:
 
         ann = self.plotter.ax.annotate(
             f"PG Slope: {abs(r.slope_psi_per_thou):.2g} psi/thou",
-            xy=(r.mid_x_raw, r.mid_y), xytext=(-65, -55),
-            textcoords="offset points", ha="right", va="top", color=GREEN,
+            xy=(r.mid_x_raw, r.mid_y), xytext=(75, 30),       # right and up, toward D
+            textcoords="offset points", ha="left", va="bottom", color=GREEN,
             arrowprops=dict(arrowstyle="->", color=GREEN),
         )
         self._annotate(ann, test_id)
@@ -493,6 +484,15 @@ class TPI:
             arrowprops=dict(arrowstyle="->", color=PURPLE),
         )
         self._annotate(ann, test_id)
+
+        # The measured flow can sit far off the flow axis (e.g. -14 gpm), so
+        # the sweep and its label are drawn with the lowest point on 0 gpm:
+        # the peak then shows the leakage directly.  It was already drawn
+        # that way live (_prepare_display); this fixes the final shift.
+        if LEAK_DISPLAY_ZERO:
+            self.plotter.set_display_offset(test_id, 0.0, -r.y_min)
+            print(f"[TPI] Leak: curve drawn shifted by {-r.y_min:+.3f} gpm "
+                  f"(lowest point on 0 gpm); result and logged data unchanged.")
 
         return r.summary_text
 

@@ -29,7 +29,7 @@ from __future__ import annotations
 import queue
 import threading
 import time
-from typing import Callable, Dict, List, Optional, Protocol, Sequence, Tuple
+from typing import Callable, Dict, List, NamedTuple, Optional, Protocol, Sequence, Tuple
 
 import matplotlib as mpl
 import matplotlib.pyplot as plt
@@ -358,20 +358,29 @@ _CARD_GAP_PX  = 10     # horizontal gap between cards
 
 # Annotation placement (see XYPlotter.arrange_annotations).
 _LABEL_GAP_PX = 6      # minimum clearance between a label and other text
-_DATA_PAD_PX  = 4      # data within this distance of a label counts as covered
-# Positions tried for a label, in order of preference, as (x sign, y sign,
-# distance scale) applied to its original offset: same direction first
-# (as is, shorter, longer), then mirrored left/right, up/down, and both.
-_LABEL_CANDIDATES: Tuple[Tuple[int, int, float], ...] = tuple(
-    (sx, sy, scale)
-    for sx, sy in ((1, 1), (-1, 1), (1, -1), (-1, -1))
-    for scale in (1.0, 0.75, 1.3, 1.7)
-)
+_DATA_PAD_PX  = 6      # data within this distance of a label counts as covered (allows for marker size / line width)
+_MIN_ARROW_PX = 20     # keep at least this gap between a label and its point
+# A label's original offset sets its direction; positions are tried in that
+# direction first, then mirrored left/right, up/down, and both, each at these
+# multiples of the original distance (closest first).
+_LABEL_DIRECTIONS: Tuple[Tuple[int, int], ...] = ((1, 1), (-1, 1), (1, -1), (-1, -1))
+_LABEL_SCALES: Tuple[float, ...] = (0.35, 0.5, 0.65, 0.8, 1.0, 1.3, 1.7)
 _FLIP_HA = {"left": "right", "right": "left"}
 _FLIP_VA = {"top": "bottom", "bottom": "top"}
 
 SeriesKey = int | str          # raw int for live data; str for overlay artists
 DataPoint = Tuple[SeriesKey, float, float, float, float]   # id, x, y, flow, pressure
+LabelLayout = Tuple[Tuple[float, float], str, str]         # (xyann offset in points, ha, va)
+
+
+class _LabelCandidate(NamedTuple):
+    """One scored label position (see XYPlotter._place_label)."""
+    tier:    int        # 0 clean + original direction, 1 clean, 2 original direction + no clash, 3 other
+    clashes: int        # leaves the plot (1) + overlapped text boxes
+    covered: int        # plotted points / line samples under the label
+    gap:     float      # px from the arrow tip to the label box
+    layout:  LabelLayout
+    box:     Bbox
 
 
 class _SettableText(Protocol):
@@ -472,6 +481,15 @@ class XYPlotter:
         self.data_queue:  queue.Queue[DataPoint] = queue.Queue()
         self.event_queue: queue.Queue[dict]      = queue.Queue()
 
+        # Display-only shifts (see set_display_offset): (dx, dy) per owning
+        # series, which overlays and annotations follow.  series_data always
+        # keeps the measured values (they are what gets logged).
+        self._display_offsets: Dict[SeriesKey, Tuple[float, float]] = {}
+        self._overlay_owner:   Dict[SeriesKey, SeriesKey] = {}    # overlay key -> owner
+        # Series drawn live with baseline(data) on 0 (see zero_series_live).
+        self._live_zero: Dict[SeriesKey, Callable[[Optional[np.ndarray]], Optional[float]]] = {}
+        self._arrange_pending: bool = False       # set on resize, done on the next frame
+
         # Thread lifecycle
         self._stop_event = threading.Event()
         self.abort_event = threading.Event()
@@ -497,8 +515,8 @@ class XYPlotter:
         self.fig.canvas.mpl_connect("close_event", self._on_close)
         self.fig.canvas.mpl_connect("key_press_event", self._on_key)
         # Label offsets are in points but the data scales with the window,
-        # so re-check annotation clearance whenever the window is resized.
-        self.fig.canvas.mpl_connect("resize_event", lambda _evt: self.arrange_annotations())
+        # so re-check annotation clearance after a resize (see _on_resize).
+        self.fig.canvas.mpl_connect("resize_event", self._on_resize)
 
     def _build_axes(self) -> None:
         """Pressure axis (left), flow axis (right), quadrant labels,
@@ -705,12 +723,16 @@ class XYPlotter:
 
         newest = self._drain_data_queue()
         if newest is not None:
-            for sid, line in self.lines.items():
-                d = self.series_data[sid]
-                line.set_data(d["X"], d["Y"])
+            self._apply_live_zero()
+            for sid in self.lines:
+                self._redraw_line(sid)
             self._show_live_sample(*newest)
         elif not self.is_running:
             self._poll_idle()
+
+        if self._arrange_pending:
+            self._arrange_pending = False
+            self.arrange_annotations()
 
     def _drain_data_queue(self) -> Optional[DataPoint]:
         """Append every queued sample to series_data; return the newest one
@@ -726,15 +748,24 @@ class XYPlotter:
             self.series_data[series_id]["Y"].append(y)
             newest = (series_id, x, y, flow, pressure)
 
+    def _apply_live_zero(self) -> None:
+        """Keep each live-zeroed series drawn with its baseline on 0."""
+        for series_id, baseline in self._live_zero.items():
+            base = baseline(self.get_series_xy(series_id))
+            if base is not None:
+                self._set_offset(series_id, 0.0, -base)
+
     def _show_live_sample(self, series_id: SeriesKey, x: float, y: float,
                           flow: float, pressure: float) -> None:
-        """Move the live marker to the newest sample and update the readouts."""
+        """Move the live marker to the newest sample (where it is drawn,
+        including any display shift) and update the readouts (measured values)."""
+        dx, dy = self._offset_of(series_id)
         if series_id in self._pressure_ids:
-            self.live_point_ax.set_data([x], [y])
+            self.live_point_ax.set_data([x + dx], [y + dy])
             self.live_point_flow.set_data([], [])
             combined = f"{y:,.1f} psi"
         else:
-            self.live_point_flow.set_data([x], [y])
+            self.live_point_flow.set_data([x + dx], [y + dy])
             self.live_point_ax.set_data([], [])
             combined = f"{y:,.2f} gpm"
         self._show_readings(x, flow, pressure, combined)
@@ -830,6 +861,9 @@ class XYPlotter:
             self.series_data[key] = _empty_series()
             if key in self.lines:
                 self.lines[key].set_data([], [])
+        self._display_offsets.clear()
+        self._overlay_owner.clear()
+        self._live_zero.clear()
 
         for ann in self.dynamic_annotations:
             try:
@@ -863,46 +897,91 @@ class XYPlotter:
         x: list,
         y: list,
         artist: plt.Artist,
+        owner: Optional[SeriesKey] = None,
     ) -> None:
-        """Register an overlay line (fit, mask, intercept) so it is tracked."""
+        """Register an overlay line (fit, mask, intercept) so it is tracked.
+        An overlay with an *owner* is drawn with that series' display shift."""
         self.series_data[key] = {"X": x, "Y": y}
         self.lines[key] = artist
-
-    def shift_series(self, series_id: SeriesKey, dx: float, dy: float) -> None:
-        """Move every point of *series_id* by (dx, dy) and redraw its line."""
-        entry = self.series_data.get(series_id)
-        if not entry:
-            return
-        entry["X"] = [x + dx for x in entry["X"]]
-        entry["Y"] = [y + dy for y in entry["Y"]]
-        line = self.lines.get(series_id)
-        if line is not None:
-            line.set_data(entry["X"], entry["Y"])
-        self.fig.canvas.draw_idle()
-
-    def shift_annotations(self, series_id: SeriesKey, dx: float, dy: float) -> None:
-        """Move the anchor (arrow tip) of every dynamic annotation tagged with
-        *series_id* (its ``series_id`` attribute) by (dx, dy)."""
-        for ann in self.dynamic_annotations:
-            if getattr(ann, "series_id", None) == series_id:
-                x, y = ann.xy
-                ann.xy = (x + dx, y + dy)
-        self.fig.canvas.draw_idle()
+        if owner is None:
+            self._overlay_owner.pop(key, None)
+        else:
+            self._overlay_owner[key] = owner
 
     def add_annotation(self, ann: plt.Annotation) -> None:
-        """Register a dynamic annotation for lifecycle management."""
+        """Register a dynamic annotation for lifecycle management.  One
+        tagged with a ``series_id`` follows that series' display shift."""
+        dx, dy = self._display_offsets.get(getattr(ann, "series_id", None), (0.0, 0.0))
+        if dx or dy:
+            x, y = ann.xy
+            ann.xy = (x + dx, y + dy)
         self.dynamic_annotations.append(ann)
+
+    # ------------------------------------------------------------------
+    # Display-only shifts
+    # ------------------------------------------------------------------
+    # A series, its overlays (add_overlay_series(owner=...)) and its
+    # annotations (series_id attribute) are given in measured coordinates
+    # and drawn moved together by one (dx, dy).  series_data keeps the
+    # measured values, so analysis and the datalog are unaffected.
+
+    def set_display_offset(self, owner: SeriesKey, dx: float, dy: float) -> None:
+        """Draw *owner*'s series, overlays and annotations moved by (dx, dy).
+        Ends live zeroing of *owner*; clear() resets every shift."""
+        self._live_zero.pop(owner, None)
+        self._set_offset(owner, dx, dy)
+        for sid in self.lines:
+            if self._owner_of(sid) == owner:
+                self._redraw_line(sid)
+        self.fig.canvas.draw_idle()
+
+    def zero_series_live(
+        self,
+        series_id: SeriesKey,
+        baseline: Callable[[Optional[np.ndarray]], Optional[float]],
+    ) -> None:
+        """While *series_id* streams in, keep it drawn shifted so that
+        ``baseline(its (N, 2) data)`` sits on 0 (e.g. analysis.leak_baseline).
+        Call before the sweep starts; set_display_offset() ends it."""
+        self._live_zero[series_id] = baseline
+
+    def _owner_of(self, series_id: SeriesKey) -> SeriesKey:
+        return self._overlay_owner.get(series_id, series_id)
+
+    def _offset_of(self, series_id: SeriesKey) -> Tuple[float, float]:
+        return self._display_offsets.get(self._owner_of(series_id), (0.0, 0.0))
+
+    def _set_offset(self, owner: SeriesKey, dx: float, dy: float) -> None:
+        """Record *owner*'s shift and move its annotations by the change."""
+        ox, oy = self._display_offsets.get(owner, (0.0, 0.0))
+        if (dx, dy) == (ox, oy):
+            return
+        self._display_offsets[owner] = (dx, dy)
+        for ann in self.dynamic_annotations:
+            if getattr(ann, "series_id", None) == owner:
+                x, y = ann.xy
+                ann.xy = (x + dx - ox, y + dy - oy)
+
+    def _redraw_line(self, series_id: SeriesKey) -> None:
+        """Push series_data[series_id] (plus any display shift) to its line."""
+        line = self.lines.get(series_id)
+        entry = self.series_data.get(series_id)
+        if line is None or entry is None:
+            return
+        dx, dy = self._offset_of(series_id)
+        if dx or dy:
+            line.set_data([x + dx for x in entry["X"]], [y + dy for y in entry["Y"]])
+        else:
+            line.set_data(entry["X"], entry["Y"])
 
     def arrange_annotations(self) -> None:
         """
         Keep every dynamic annotation's label inside the plot and clear of
         the other labels, the results box, and the quadrant letters.
 
-        Labels are handled in the order they were added.  A label keeps its
-        original offset unless that position clashes (overlaps other text or
-        leaves the plot); covering data alone does not move it.  A clashing
-        label moves to the clear alternative from _LABEL_CANDIDATES that
-        covers the least plotted data (markers, fit and slope lines).
+        Labels are handled in the order they were added and placed as close
+        to their point as they can be (see _place_label): the original offset
+        gives the direction, and _LABEL_SCALES the distances tried.
         Annotations whose anchor point is outside the plot are skipped
         (matplotlib does not draw them).  Only label positions change —
         never the anchor (arrow tip).
@@ -973,13 +1052,29 @@ class XYPlotter:
     @staticmethod
     def _place_label(ann: plt.Annotation, renderer, plot_box: Bbox,
                      obstacles: List[Bbox], points: np.ndarray) -> Bbox:
-        """Move *ann*'s label to its best candidate position; return its pixel box."""
+        """
+        Move *ann*'s label as close to its point as possible; return its pixel box.
+
+        Positions are every direction × distance in _LABEL_DIRECTIONS ×
+        _LABEL_SCALES.  A position *clashes* if it leaves the plot or overlaps
+        other text, and *covers* data if plotted points/lines lie under it;
+        positions closer than _MIN_ARROW_PX to the point are skipped.  The
+        lowest tier wins (see _LabelCandidate), then fewest clashes, least
+        data covered, closest:
+          0. clean (no clash, no data) in the original direction;
+          1. clean in another direction;
+          2. original direction, clash-free;
+          3. anything else.
+        The original direction is scored first; when it already has a usable
+        tier-0 position the other directions cannot win and are skipped.
+        """
         if not hasattr(ann, "_preferred_layout"):
             ann._preferred_layout = (tuple(ann.xyann), ann.get_ha(), ann.get_va())
         (dx, dy), ha, va = ann._preferred_layout
+        tip_x, tip_y = ann.axes.transData.transform(ann.xy) if ann.axes is not None else (0.0, 0.0)
 
-        best_key, best = None, None
-        for order, (sx, sy, scale) in enumerate(_LABEL_CANDIDATES):
+        def score(direction: int, scale: float) -> _LabelCandidate:
+            sx, sy = _LABEL_DIRECTIONS[direction]
             layout = ((sx * dx * scale, sy * dy * scale),
                       _FLIP_HA.get(ha, ha) if sx < 0 else ha,
                       _FLIP_VA.get(va, va) if sy < 0 else va)
@@ -989,25 +1084,32 @@ class XYPlotter:
             ann.update_positions(renderer)
             box = Text.get_window_extent(ann, renderer)   # label only, not the arrow
 
+            gap = float(np.hypot(max(box.x0 - tip_x, tip_x - box.x1, 0.0),
+                                 max(box.y0 - tip_y, tip_y - box.y1, 0.0)))
             outside = not (box.x0 >= plot_box.x0 and box.x1 <= plot_box.x1
                            and box.y0 >= plot_box.y0 and box.y1 <= plot_box.y1)
             clashes = int(outside) + sum(box.overlaps(o) for o in obstacles)
-            if order == 0 and clashes == 0:
-                return box                    # original position is clear: keep it
             near = box.padded(_DATA_PAD_PX)
             covered = int(((points[:, 0] >= near.x0) & (points[:, 0] <= near.x1)
                            & (points[:, 1] >= near.y0) & (points[:, 1] <= near.y1)).sum())
-            key = (clashes, covered, order)
-            if best_key is None or key < best_key:
-                best_key, best = key, (layout, box)
-            if clashes == 0 and covered == 0:
-                break
+            clean = clashes == 0 and covered == 0
+            same = direction == 0
+            tier = 0 if clean and same else 1 if clean else 2 if same and clashes == 0 else 3
+            return _LabelCandidate(tier, clashes, covered, gap, layout, box)
 
-        (xyann, ha_best, va_best), box = best
+        candidates = [score(0, s) for s in _LABEL_SCALES]
+        if not any(c.tier == 0 and c.gap >= _MIN_ARROW_PX for c in candidates):
+            candidates += [score(d, s) for d in range(1, len(_LABEL_DIRECTIONS))
+                           for s in _LABEL_SCALES]
+
+        usable = [c for c in candidates if c.gap >= _MIN_ARROW_PX] or candidates
+        best = min(usable, key=lambda c: (c.tier, c.clashes, c.covered, c.gap))
+
+        xyann, ha_best, va_best = best.layout
         ann.xyann = xyann
         ann.set_ha(ha_best)
         ann.set_va(va_best)
-        return box
+        return best.box
 
     def set_window_title(self, title: str) -> None:
         self._base_window_title = title
@@ -1067,6 +1169,12 @@ class XYPlotter:
     def _zero_spool_pos(self, _event) -> None:
         """Reset the Spool Pos. readout to 0.000 (display only)."""
         self._indicator_values["spool"].set_text("0.000")
+
+    def _on_resize(self, _event) -> None:
+        """Label offsets are in points but the data scales with the window,
+        so re-arrange labels — once, on the next animation frame, rather
+        than for every event of a drag-resize."""
+        self._arrange_pending = True
 
     def _on_close(self, _event) -> None:
         self._stop_event.set()
