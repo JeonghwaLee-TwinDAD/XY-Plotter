@@ -23,8 +23,6 @@ from matplotlib.widgets import Button
 
 import analysis as an
 from config import (
-    LAP_AUTO_ZERO_MODES,
-    LAP_ZERO_WINDOW,
     PART_NUMBER,
     SUPPLY_PRESSURE,
     TEST_SEQUENCE,
@@ -239,10 +237,7 @@ class TPI:
             self.plotter.set_window_title(title)
             self._acquire(test_id, cfg.mode)
             if self.plotter.is_running:
-                # Intercepts come from the raw profile; zeroing is display-only.
                 self._analyse_and_annotate(test_id, cfg.mode)
-                if cfg.mode in LAP_AUTO_ZERO_MODES:
-                    self._auto_zero_flow(test_id, cfg.mode)
         finally:
             self._is_executing = False
 
@@ -268,28 +263,6 @@ class TPI:
             if not self.plotter.is_running or self.plotter.abort_event.is_set():
                 break
             plt.pause(0.01)
-
-    def _auto_zero_flow(self, test_id: int, mode: str) -> None:
-        """
-        After the lap analysis (done on the raw profile), shift the sweep so
-        its lapped (flat) section sits on 0 gpm.  The masked points, fit
-        lines, and intercept markers move with it so they stay on the data;
-        the stored x-intercepts and lap results are not changed.
-        """
-        data_xy = self.plotter.get_series_xy(test_id)
-        if data_xy is None:
-            return
-        offset = an.lap_flow_offset(data_xy)
-        if offset is None:
-            print(f"[TPI] {mode}: too few samples within ±{LAP_ZERO_WINDOW:g} of x = 0 "
-                  f"to auto-zero flow; left unshifted.")
-            return
-        for key in (test_id, *(f"{kind}_{direction}_{test_id}"
-                               for kind in ("mask", "fit", "int")
-                               for direction in ("up", "down"))):
-            self.plotter.shift_series(key, -offset)
-        print(f"[TPI] {mode}: flow display auto-zeroed by {-offset:+.3f} gpm "
-              f"(intercepts from the raw profile).")
 
     def _annotate(self, ann: plt.Annotation, test_id: int) -> None:
         """Tag a freshly-created annotation with its series and register it."""

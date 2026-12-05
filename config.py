@@ -58,19 +58,6 @@ SUPPLY_PRESSURE_TOLERANCE: float = 25.0  # psi
 
 
 # ---------------------------------------------------------------------------
-# Lap auto-zero
-# The lap regression and x-intercepts always use the raw (unshifted)
-# profile.  Afterwards, for these modes, the flow offset of the lapped (flat)
-# section — the median flow of samples with |x| <= LAP_ZERO_WINDOW — is
-# subtracted from the plotted sweep and its fit overlays, so that section
-# sits on 0 gpm on screen.
-# ---------------------------------------------------------------------------
-LAP_AUTO_ZERO_MODES = ("3way-C1", "3way-C2")   # 3-way AB and CD
-LAP_ZERO_WINDOW:     float = 1.0   # half-width around x = 0, in spool-position (x-axis) units
-LAP_ZERO_MIN_POINTS: int   = 3     # fewer samples in the window → leave the run unshifted
-
-
-# ---------------------------------------------------------------------------
 # Test sequence definition
 # Each entry maps a logical test_id to its mode string, window title, and
 # CSV simulation file.  Adding a new test point means adding one entry here.
