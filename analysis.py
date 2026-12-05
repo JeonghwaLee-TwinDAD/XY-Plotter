@@ -22,6 +22,8 @@ from config import (
     LAB_DISPLACEMENT_MAX,
     LAB_DISPLACEMENT_MIN,
     LAP_CONDITION,
+    LAP_ZERO_MIN_POINTS,
+    LAP_ZERO_WINDOW,
     LEAKAGE_MAX,
     NO_LOAD_DRIFT_MAX,
     NO_LOAD_DRIFT_MIN,
@@ -114,6 +116,23 @@ def analyse_lap(data_xy: np.ndarray) -> LapResult:
     down_reg = _fit_regression(data_xy[down_mask])
 
     return LapResult(up=up_reg, down=down_reg)
+
+
+def lap_flow_offset(
+    data_xy: np.ndarray,
+    window: float = LAP_ZERO_WINDOW,
+    min_points: int = LAP_ZERO_MIN_POINTS,
+) -> Optional[float]:
+    """
+    Flow offset of a lap sweep's lapped (flat) section, which should read 0 gpm.
+
+    Returns the median flow of samples with ``|x| <= window``, or None when
+    fewer than *min_points* samples fall inside the window.
+    """
+    near_null = np.abs(data_xy[:, 0]) <= window
+    if np.count_nonzero(near_null) < min_points:
+        return None
+    return float(np.median(data_xy[near_null, 1]))
 
 
 # ---------------------------------------------------------------------------

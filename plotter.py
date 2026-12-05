@@ -837,6 +837,17 @@ class XYPlotter:
         arr = arr[~np.isnan(arr).any(axis=1)]
         return arr if len(arr) > 0 else None
 
+    def shift_series(self, series_id: SeriesKey, dy: float) -> None:
+        """Add *dy* to every Y value of *series_id* and redraw its line."""
+        entry = self.series_data.get(series_id)
+        if not entry:
+            return
+        entry["Y"] = [y + dy for y in entry["Y"]]
+        line = self.lines.get(series_id)
+        if line is not None:
+            line.set_data(entry["X"], entry["Y"])
+        self.fig.canvas.draw_idle()
+
     def add_overlay_series(
         self,
         key: str,
