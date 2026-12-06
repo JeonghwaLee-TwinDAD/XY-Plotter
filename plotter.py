@@ -21,7 +21,7 @@ Module layout:
   1. Theme palette and global rcParams
   2. Widget styling (buttons, indicator cards)
   3. Pixel-pinned layout (widgets keep a fixed pixel size across resizes)
-  4. Tk toolbar add-ons (status lamp, timing label, live readout)
+  4. Toolbar add-ons (status lamp, plot-loop timing)
   5. XYPlotter
 """
 
@@ -252,14 +252,74 @@ def pin_axes_flush(fig: Figure, ax: Axes, *, width_px: float, height_px: float,
 
 
 # ===========================================================================
-# 4. Tk toolbar add-ons (TkAgg backend only)
+# 4. Toolbar add-ons (status lamp and plot-loop timing; Tk and Qt)
 # ===========================================================================
+_LampSetter = Callable[[str, str], None]      # set_status(name, detail="")
+
+
 def _tk_toolbar(fig: Figure):
     """Return the figure's Tk navigation toolbar, or None on other backends."""
     toolbar = getattr(getattr(fig.canvas, "manager", None), "toolbar", None)
     if toolbar is None or not hasattr(toolbar, "winfo_children"):
         return None
     return toolbar
+
+
+def _qt_toolbar(fig: Figure):
+    """Return the figure's Qt navigation toolbar (a QToolBar), or None."""
+    toolbar = getattr(getattr(fig.canvas, "manager", None), "toolbar", None)
+    if toolbar is None or not hasattr(toolbar, "addWidget") or hasattr(toolbar, "winfo_children"):
+        return None
+    return toolbar
+
+
+def _qt_push_right(toolbar) -> None:
+    """Make widgets added to a Qt toolbar from now on sit at its right end."""
+    from matplotlib.backends.qt_compat import QtWidgets
+
+    if not hasattr(toolbar, "locLabel"):            # matplotlib's expanding label already does it
+        spacer = QtWidgets.QWidget(toolbar)
+        spacer.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding,
+                             QtWidgets.QSizePolicy.Policy.Preferred)
+        toolbar.addWidget(spacer)
+
+
+def _add_qt_toolbar_label(toolbar, color: str = INK):
+    """Add a plain text label to a Qt toolbar (after anything added before
+    it). Returns the QLabel."""
+    from matplotlib.backends.qt_compat import QtWidgets
+
+    label = QtWidgets.QLabel(toolbar)
+    label.setStyleSheet(f"color: {color};")
+    label.setContentsMargins(0, 0, 14, 0)
+    toolbar.addWidget(label)
+    return label
+
+
+def _add_qt_status_lamp(toolbar, colors: Dict[str, str], initial: str) -> _LampSetter:
+    """Add a "● STATUS  detail" lamp to a Qt toolbar (after anything added
+    before it). Returns set_status(name, detail=""); unknown names show in GREY."""
+    from html import escape
+    from matplotlib.backends.qt_compat import QtWidgets
+
+    label = QtWidgets.QLabel(toolbar)
+    label.setContentsMargins(0, 0, 8, 0)
+    toolbar.addWidget(label)
+    shown: List[Tuple[str, str]] = []
+
+    def set_status(name: str, detail: str = "") -> None:
+        if shown and shown[0] == (name, detail):
+            return                                   # unchanged: don't touch the widget
+        shown[:] = [(name, detail)]
+        color = colors.get(name, GREY)
+        text = (f'<span style="color:{color}; font-size:13pt">&#9679;</span>&nbsp;'
+                f'<b style="color:{color}">{escape(name.upper())}</b>')
+        if detail:
+            text += f'&nbsp;&nbsp;<span style="color:{GREY}">{escape(detail)}</span>'
+        label.setText(text)
+
+    set_status(initial)
+    return set_status
 
 
 def _style_toolbar(toolbar) -> None:
@@ -280,9 +340,9 @@ def _style_toolbar(toolbar) -> None:
     recolor(toolbar)
 
 
-def _add_status_lamp(toolbar, colors: Dict[str, str], initial: str) -> Callable[[str], None]:
-    """Pack a "● STATUS" lamp at the toolbar's right edge.
-    Returns set_status(name); unknown names show in GREY."""
+def _add_status_lamp(toolbar, colors: Dict[str, str], initial: str) -> _LampSetter:
+    """Pack a "● STATUS  detail" lamp at the Tk toolbar's right edge.
+    Returns set_status(name, detail=""); unknown names show in GREY."""
     import tkinter as tk
 
     frame = tk.Frame(toolbar, background=PANEL)
@@ -292,11 +352,18 @@ def _add_status_lamp(toolbar, colors: Dict[str, str], initial: str) -> Callable[
     dot.grid(row=0, column=0, padx=(0, 3))
     text = tk.Label(frame, font=("TkDefaultFont", 9, "bold"), background=PANEL)
     text.grid(row=0, column=1, sticky="w")
+    info = tk.Label(frame, font=("TkDefaultFont", 9), foreground=GREY, background=PANEL)
+    info.grid(row=0, column=2, padx=(6, 0), sticky="w")
+    shown: List[Tuple[str, str]] = []
 
-    def set_status(name: str) -> None:
+    def set_status(name: str, detail: str = "") -> None:
+        if shown and shown[0] == (name, detail):
+            return                                   # unchanged: don't touch the widgets
+        shown[:] = [(name, detail)]
         color = colors.get(name, GREY)
         dot.configure(foreground=color)
         text.configure(text=name.upper(), foreground=color)
+        info.configure(text=detail)
 
     set_status(initial)
     return set_status
@@ -315,18 +382,6 @@ def _add_toolbar_label(toolbar, color: str = INK):
     return label
 
 
-def _add_toolbar_combo_readout(toolbar, color: str = INK):
-    """Place a single bold readout label at the center of the toolbar. Returns the Tk Label."""
-    import tkinter as tk
-
-    frame = tk.Frame(toolbar, background=PANEL)
-    frame.place(relx=0.5, rely=0.5, anchor="center")
-    label = tk.Label(frame, text="--", font=("TkDefaultFont", 13, "bold"),
-                     foreground=color, background=PANEL)
-    label.pack()
-    return label
-
-
 # ===========================================================================
 # 5. XYPlotter
 # ===========================================================================
@@ -338,14 +393,14 @@ _WINDOW_TITLE = "FlowGrind - XY Plotter"
 
 # Status lamp states (see XYPlotter.set_daq_status).
 _LAMP_COLORS: Dict[str, str] = {
-    "Acquiring":  BLUE,
-    "DAQ Ready":  GREEN,
-    "Out of Tol": AMBER,
-    "Standby":    GREY,
+    "Acquiring":   BLUE,
+    "DAQ Ready":   GREEN,
+    "DAQ Offline": AMBER,
+    "Standby":     GREY,
 }
 
-# Live indicators: (key, caption, unit, value color).  With a Tk toolbar only
-# the first (Spool Pos.) is a card; Pressure/Flow share one toolbar readout.
+# Live indicators: (key, caption, unit, value color), shown as cards in the
+# row above the graph: Spool Pos., its Zero button, then Pressure and Flow.
 _INDICATORS: Tuple[Tuple[str, str, str, str], ...] = (
     ("spool",    "Spool Pos.", "in",  INK),
     ("pressure", "Pressure",   "psi", RED),
@@ -354,7 +409,9 @@ _INDICATORS: Tuple[Tuple[str, str, str, str], ...] = (
 
 # Widget row above the graph, in pixels.
 _ROW_GAP_PX   = 8      # gap between the graph's top edge and the widget row
-_CARD_W_PX    = 160
+_CARD_W_PX    = 160    # Spool Pos. card
+_READING_CARD_W_PX = 145   # Pressure / Flow cards (row still clears the test selector at 1000 px)
+_ZERO_W_PX    = 50     # Zero button next to the Spool Pos. card
 _CARD_H_PX    = 34
 _CARD_GAP_PX  = 10     # horizontal gap between cards
 
@@ -362,6 +419,9 @@ _CARD_GAP_PX  = 10     # horizontal gap between cards
 # each redraw, wait at least this multiple of its cost before the next, so
 # the GUI stays free for window moves/resizes and input between redraws.
 _DRAW_HEADROOM = 1.5
+# Between sweeps, live DAQ readouts refresh at most this often (seconds):
+# each refresh costs a full redraw, and 2 Hz is easy to read.
+_IDLE_READ_S = 0.5
 
 # Annotation placement (see XYPlotter.arrange_annotations).
 _LABEL_GAP_PX = 6      # minimum clearance between a label and other text
@@ -403,6 +463,16 @@ class _TkLabelText:
 
     def set_text(self, s: str) -> None:
         self._label.configure(text=s)
+
+
+class _QtLabelText:
+    """Adapts a Qt QLabel to the same `.set_text(...)` interface."""
+
+    def __init__(self, label) -> None:
+        self._label = label
+
+    def set_text(self, s: str) -> None:
+        self._label.setText(s)
 
 
 
@@ -465,6 +535,7 @@ class XYPlotter:
         self.is_running: bool = False
         self._last_draw: float = 0.0          # perf_counter() of the last redraw
         self._draw_cost: float = 0.0          # seconds the last redraw took
+        self._last_idle_read: float = 0.0     # perf_counter() of the last idle DAQ read
         self._base_window_title: str = _WINDOW_TITLE
         self._part_info: str = ""             # "P/N: … | S/N: …", shown in the window title
         self._last_timestamp: str = ""
@@ -475,8 +546,11 @@ class XYPlotter:
         # tests instead of "--".
         self.idle_reader: Optional[Callable[[], Tuple[float, float, float]]] = None
         # is_channels_ready() -> bool drives the lamp's "DAQ Ready" vs.
-        # "Out of Tol" state while idle.
+        # "DAQ Offline" state while idle.
         self.is_channels_ready: Optional[Callable[[], bool]] = None
+        # hardware_detail() -> str is shown next to the lamp, e.g.
+        # "PXI_4300 not connected · sweeps replay simulation files".
+        self.hardware_detail: Optional[Callable[[], str]] = None
         # series_labels[series_id] names the test a series belongs to; it
         # tags readings on the Pressure/Flow cards (e.g. "PG", "Leak").
         self.series_labels: Dict[SeriesKey, str] = {}
@@ -508,13 +582,19 @@ class XYPlotter:
         if self.fig.canvas.manager is not None:
             self.fig.canvas.manager.set_window_title(self._base_window_title)
 
-        self._toolbar = _tk_toolbar(self.fig)
-        self._set_daq_status: Callable[[str], None]
+        self._toolbar = _tk_toolbar(self.fig)            # Tk only: also hosts readouts
+        qt_toolbar = _qt_toolbar(self.fig)
+        self._set_daq_status: _LampSetter
+        self._qt_timing_label = None                     # Qt: plot-loop timing, left of the lamp
         if self._toolbar is not None:
             _style_toolbar(self._toolbar)
             self._set_daq_status = _add_status_lamp(self._toolbar, _LAMP_COLORS, initial="Standby")
+        elif qt_toolbar is not None:
+            _qt_push_right(qt_toolbar)
+            self._qt_timing_label = _add_qt_toolbar_label(qt_toolbar, color=GREY)
+            self._set_daq_status = _add_qt_status_lamp(qt_toolbar, _LAMP_COLORS, initial="Standby")
         else:
-            self._set_daq_status = lambda _status: None
+            self._set_daq_status = lambda _status, _detail="": None
 
         self.fig.canvas.mpl_connect("close_event", self._on_close)
         self.fig.canvas.mpl_connect("key_press_event", self._on_key)
@@ -573,10 +653,13 @@ class XYPlotter:
         )
 
         # Timing diagnostic — on the toolbar (left of the status lamp) when
-        # there is one; otherwise as figure text in the bottom-right corner.
+        # there is one (Tk or Qt); otherwise as figure text in the bottom-right corner.
         self.timing_text: _SettableText
         if self._toolbar is not None:
             self.timing_text = _TkLabelText(_add_toolbar_label(self._toolbar, color=GREY))
+            self.timing_text.set_text("Plot Loop: -- ms")
+        elif self._qt_timing_label is not None:
+            self.timing_text = _QtLabelText(self._qt_timing_label)
             self.timing_text.set_text("Plot Loop: -- ms")
         else:
             self.timing_text = self.fig.text(
@@ -586,47 +669,40 @@ class XYPlotter:
             )
 
     def _build_indicators(self) -> None:
-        """Live Spool Pos./Pressure/Flow readouts.
+        """Live readouts in the row above the graph, on every backend:
+        [Spool Pos.] [Zero] [Pressure psi] [Flow gpm].
 
-        With a Tk toolbar, Pressure+Flow share one centered toolbar readout
-        and Spool Pos. is a card above the graph with a "Zero" button beside
-        it.  Without one, all three are cards side by side (no Zero button).
         Cards are anchored a fixed gap above the graph's top edge (not the
         figure's), so they never drift into the plot on short windows.
         """
         self._indicator_values: Dict[str, _SettableText] = {}
         self._indicator_tags: Dict[str, Text] = {}       # source tag per card
-        self._pressure_flow_text: Optional[_SettableText]
-        if self._toolbar is not None:
-            self._pressure_flow_text = _TkLabelText(
-                _add_toolbar_combo_readout(self._toolbar, color=INK)
-            )
-            card_specs = _INDICATORS[:1]
-        else:
-            self._pressure_flow_text = None
-            card_specs = _INDICATORS
 
-        for i, (key, label, unit, color) in enumerate(card_specs):
+        x_offset = 0
+        for key, label, unit, color in _INDICATORS:
+            width = _CARD_W_PX if key == "spool" else _READING_CARD_W_PX
             card_ax, value_text, tag_text = _draw_indicator_card(
                 self.fig, [0.1, 0.9, 0.1, 0.05], label, unit, color
             )
             _pin_axes_above_left(
-                self.fig, card_ax, self.ax, width_px=_CARD_W_PX, height_px=_CARD_H_PX,
-                x_offset_px=i * (_CARD_W_PX + _CARD_GAP_PX), gap_px=_ROW_GAP_PX,
+                self.fig, card_ax, self.ax, width_px=width, height_px=_CARD_H_PX,
+                x_offset_px=x_offset, gap_px=_ROW_GAP_PX,
             )
             self._indicator_values[key] = value_text
             self._indicator_tags[key] = tag_text
+            x_offset += width + _CARD_GAP_PX
 
-        if self._pressure_flow_text is not None:
-            ax_zero = self.fig.add_axes([0.1, 0.9, 0.05, 0.05])
-            self.btn_zero_spool = Button(ax_zero, "Zero")
-            self.btn_zero_spool.on_clicked(self._zero_spool_pos)
-            style_button(self.btn_zero_spool, fill=PANEL_2, text_color=INK,
-                         bold=False, fontsize=8)
-            _pin_axes_above_left(
-                self.fig, ax_zero, self.ax, width_px=50, height_px=_CARD_H_PX,
-                x_offset_px=_CARD_W_PX + _CARD_GAP_PX, gap_px=_ROW_GAP_PX,
-            )
+            if key == "spool":            # Zero button right after the Spool Pos. card
+                ax_zero = self.fig.add_axes([0.1, 0.9, 0.05, 0.05])
+                self.btn_zero_spool = Button(ax_zero, "Zero")
+                self.btn_zero_spool.on_clicked(self._zero_spool_pos)
+                style_button(self.btn_zero_spool, fill=PANEL_2, text_color=INK,
+                             bold=False, fontsize=8)
+                _pin_axes_above_left(
+                    self.fig, ax_zero, self.ax, width_px=_ZERO_W_PX, height_px=_CARD_H_PX,
+                    x_offset_px=x_offset, gap_px=_ROW_GAP_PX,
+                )
+                x_offset += _ZERO_W_PX + _CARD_GAP_PX
 
     def _build_run_button(self) -> None:
         """Start/Stop button, pinned to the figure's top-right corner."""
@@ -758,17 +834,18 @@ class XYPlotter:
     def _show_live_sample(self, series_id: SeriesKey, x: float, y: float,
                           flow: float, pressure: float) -> None:
         """Move the live marker to the newest sample (where it is drawn,
-        including any display shift) and update the readouts (measured values)."""
+        including any display shift) and update the readouts (measured values).
+        A sample without a position or value (NaN: no DAQ reading) is skipped."""
+        if not (x == x and y == y):
+            return
         dx, dy = self._offset_of(series_id)
         if series_id in self._pressure_ids:
             self.live_point_ax.set_data([x + dx], [y + dy])
             self.live_point_flow.set_data([], [])
-            combined = f"{y:,.1f} psi"
         else:
             self.live_point_flow.set_data([x + dx], [y + dy])
             self.live_point_ax.set_data([], [])
-            combined = f"{y:,.2f} gpm"
-        self._show_readings(x, flow, pressure, combined, source=self.series_labels.get(series_id, ""))
+        self._show_readings(x, flow, pressure, source=self.series_labels.get(series_id, ""))
 
     def _poll_idle(self) -> None:
         """Between sweeps: refresh the lamp and, when the DAQ channels are
@@ -779,9 +856,6 @@ class XYPlotter:
         Only runs while is_running is False so this never reads the same
         nidaqmx Task as the sweep thread.  Errors are logged and swallowed —
         see _update_plot for why nothing may escape a frame."""
-        if not callable(self.idle_reader):
-            return
-
         ready = True                      # no readiness hook: assume the reader is live
         if callable(self.is_channels_ready):
             try:
@@ -789,28 +863,29 @@ class XYPlotter:
             except Exception as exc:
                 print(f"[Plotter] is_channels_ready failed: {exc}")
                 ready = False
-            self.set_daq_status("DAQ Ready" if ready else "Out of Tol")
-        if not ready:
+            self.set_daq_status("DAQ Ready" if ready else "DAQ Offline", self._hardware_detail())
+        if not ready or not callable(self.idle_reader):
             return
+        now = time.perf_counter()
+        if now - self._last_idle_read < _IDLE_READ_S:
+            return
+        self._last_idle_read = now
 
         try:
             x, flow, pressure = self.idle_reader()
         except Exception as exc:
             print(f"[Plotter] idle_reader failed, skipping this frame: {exc}")
         else:
-            self._show_readings(x, flow, pressure, f"{pressure:,.1f} psi · {flow:.2f} gpm",
-                                source="Live")
+            if x != x and flow != flow and pressure != pressure:
+                return                    # no reading yet (all NaN): keep the readouts
+            self._show_readings(x, flow, pressure, source="Live")
 
-    def _show_readings(self, x: float, flow: float, pressure: float, combined: str,
-                       source: str = "") -> None:
-        """Write Spool Pos., plus either the combined Pressure/Flow toolbar
-        readout (*combined*) or the separate Pressure and Flow cards, each
+    def _show_readings(self, x: float, flow: float, pressure: float, source: str = "") -> None:
+        """Write the Spool Pos., Pressure and Flow cards; Pressure and Flow are
         tagged with *source* (the test, or "Live").  A NaN reading means "not
         measured": that card keeps its last value and tag."""
-        self._indicator_values["spool"].set_text(f"{x:.3f}")
-        if self._pressure_flow_text is not None:
-            self._pressure_flow_text.set_text(combined)
-            return
+        if x == x:                        # not NaN
+            self._indicator_values["spool"].set_text(f"{x:.3f}")
         for key, value, fmt in (("pressure", pressure, "{:.1f}"), ("flow", flow, "{:.3f}")):
             if value == value:            # not NaN
                 self._indicator_values[key].set_text(fmt.format(value))
@@ -848,7 +923,7 @@ class XYPlotter:
         self.is_running = True
         self.abort_event.clear()
         self._paint_run_button("Stop", fill=RED, text_color=WHITE)
-        self.set_daq_status("Acquiring")
+        self.set_daq_status("Acquiring", self._hardware_detail())
         self.event_queue.put({"cmd": "START"})
 
     def stop(self) -> None:
@@ -1135,10 +1210,20 @@ class XYPlotter:
         self._part_info = f"P/N: {part_number or '—'} | S/N: {serial_number or '—'}"
         self._refresh_window_title(force=True)
 
-    def set_daq_status(self, status: str) -> None:
-        """Switch the toolbar's panel lamp to one of "Acquiring", "DAQ Ready",
-        "Out of Tol", or "Standby". No-op when there's no Tk toolbar."""
-        self._set_daq_status(status)
+    def set_daq_status(self, status: str, detail: str = "") -> None:
+        """Switch the toolbar's status lamp to one of "Acquiring", "DAQ Ready",
+        "DAQ Offline", or "Standby", with optional *detail* text beside it.
+        No-op when there's no Tk or Qt toolbar."""
+        self._set_daq_status(status, detail)
+
+    def _hardware_detail(self) -> str:
+        if not callable(self.hardware_detail):
+            return ""
+        try:
+            return self.hardware_detail()
+        except Exception as exc:
+            print(f"[Plotter] hardware_detail failed: {exc}")
+            return ""
 
     # ------------------------------------------------------------------
     # Internal helpers and event handlers
@@ -1172,8 +1257,6 @@ class XYPlotter:
             value_text.set_text("--")
         for tag_text in self._indicator_tags.values():
             tag_text.set_text("")
-        if self._pressure_flow_text is not None:
-            self._pressure_flow_text.set_text("--")
 
     def _toggle_run(self, _event) -> None:
         if self.is_running:

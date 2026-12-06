@@ -6,11 +6,11 @@ Hardware abstraction layer for the FlowGrind test system.
 Responsible for setting up test stand valves, sweeping the spool, and
 reading back live sensors (Encoder, Flow Meter, Pressure Transducers).
 
-DAQ channel mapping — named aliases on Dev1 (configured in NI MAX)
---------------------------------------------------------------------
-  Position — Dev1/ai0  (linear pot / encoder voltage → X axis)
-  Flow     — Dev1/ai1  (flow transducer voltage     → Y axis, flow tests)
-  Pressure — Dev1/ai2  (pressure transducer voltage → Y axis, PG/NoLoad tests)
+DAQ channel mapping — named aliases on DAQ_DEVICE (PXI_4300, configured in NI MAX)
+-----------------------------------------------------------------------------------
+  Position — PXI_4300/ai0  (linear pot / encoder voltage → X axis)
+  Flow     — PXI_4300/ai1  (flow transducer voltage     → Y axis, flow tests)
+  Pressure — PXI_4300/ai2  (pressure transducer voltage → Y axis, PG/NoLoad tests)
 """
 
 import csv
@@ -23,14 +23,14 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 import numpy as np
 import nidaqmx
-from nidaqmx.constants import AcquisitionType
+from nidaqmx.constants import AcquisitionType, OverwriteMode, ReadRelativeTo
 
 from config import FLOW_LIMIT, SIMULATION, SIMULATE_SWEEPS, STROKE, SUPPLY_PRESSURE, TEST_SEQUENCE
 
 # ---------------------------------------------------------------------------
 # DAQ timing constants
 # ---------------------------------------------------------------------------
-DAQ_DEVICE       = "Dev1"
+DAQ_DEVICE       = "PXI_4300"   # NI MAX device name (PXIe-4300); was "Dev1"
 SAMPLE_RATE      = 1000   # Hz
 SAMPLES_PER_READ = 10     # samples per channel per read (= 10 ms per chunk)
 
@@ -38,9 +38,9 @@ NUM_AI_CHANNELS  = 3
 
 # Channel aliases (name_to_assign_to_channel), added to the task in this
 # order — index in the averaged read matches the add order below.
-_CH_POSITION = 0   # "Position" — Dev1/ai0
-_CH_FLOW     = 1   # "Flow"     — Dev1/ai1
-_CH_PRESSURE = 2   # "Pressure" — Dev1/ai2
+_CH_POSITION = 0   # "Position" — <DAQ_DEVICE>/ai0
+_CH_FLOW     = 1   # "Flow"     — <DAQ_DEVICE>/ai1
+_CH_PRESSURE = 2   # "Pressure" — <DAQ_DEVICE>/ai2
 
 # ---------------------------------------------------------------------------
 # Hardware sweep & simulation playback parameters
@@ -131,13 +131,16 @@ class HardwareInterface:
             task.timing.cfg_samp_clk_timing(
                 rate=SAMPLE_RATE,
                 sample_mode=AcquisitionType.CONTINUOUS,
-                # Buffer sized for ~30s, not just one read chunk: when
-                # SIMULATE_SWEEPS is on, sweeps don't drain this task at all
-                # (they run on software-simulated data instead), so the
-                # buffer must outlast the longest sweep or it overflows —
-                # which would otherwise leave idle reads broken afterward.
-                samps_per_chan=SAMPLE_RATE * 30,
+                samps_per_chan=SAMPLE_RATE * 30,       # buffer: 30 s of samples
             )
+            # Every read returns the NEWEST SAMPLES_PER_READ samples, and the
+            # buffer overwrites samples that were never read.  Reads are much
+            # slower than the 1 kHz acquisition, so reading the oldest samples
+            # instead would show readings that lag further and further behind
+            # and overflow the buffer after ~30 s ("not able to keep up").
+            task.in_stream.overwrite = OverwriteMode.OVERWRITE_UNREAD_SAMPLES
+            task.in_stream.relative_to = ReadRelativeTo.MOST_RECENT_SAMPLE
+            task.in_stream.offset = -SAMPLES_PER_READ
             task.start()
         except nidaqmx.errors.Error as e:     # DaqError, or DaqNotFoundError (no driver)
             print(f"[Hardware] DAQmx task failed to start: {e}")
@@ -149,6 +152,17 @@ class HardwareInterface:
         self.is_connected = True
         print(f"[Hardware] DAQ task started — Position, Flow, Pressure ({DAQ_DEVICE}/ai0:2).")
         print("[Hardware] Connected to Test Stand DAQ/PLC.")
+
+    def status_detail(self) -> str:
+        """One line for the status lamp: DAQ state and where sweep data comes from."""
+        if SIMULATION:
+            daq = "simulation mode, no DAQ"
+        elif self.daq_task is not None:
+            daq = f"{DAQ_DEVICE}/ai0:2 at {SAMPLE_RATE} Hz"
+        else:
+            daq = f"{DAQ_DEVICE} not connected"
+        replay = SIMULATE_SWEEPS or self.daq_task is None          # same rule as sweep_spool
+        return f"{daq} · sweeps {'replay simulation files' if replay else 'read the DAQ'}"
 
     def disconnect_daq(self, quiet: bool = False) -> None:
         """Stop and close the DAQ task.  Safe to call more than once; the
@@ -174,15 +188,16 @@ class HardwareInterface:
 
     def read_voltages(self) -> np.ndarray:
         """
-        Read one chunk of SAMPLES_PER_READ samples from all three aliased
-        channels (Position, Flow, Pressure) and return per-channel mean
-        voltages.
+        Read the most recent SAMPLES_PER_READ samples (see connect_daq) from
+        all three aliased channels (Position, Flow, Pressure) and return
+        per-channel mean voltages.
 
         Returns:
             np.ndarray shape (3,): [position_V, flow_V, pressure_V]
-            Returns zeros if the DAQ task is unavailable.
+            Zeros if the DAQ task is unavailable.  NaN for every channel when
+            there is no reading yet (task just started) or the read failed —
+            callers then keep their last value instead of showing zeros.
 
-        Pattern follows the voltage_sample.py example:
           • task.read() returns a list-of-lists for multi-channel tasks.
           • Reshape to (channels, samples) when ndim == 1 (single-sample edge case).
           • Average across the sample dimension for noise reduction.
@@ -190,20 +205,24 @@ class HardwareInterface:
         if self.daq_task is None:
             return np.zeros(NUM_AI_CHANNELS)
 
+        no_reading = np.full(NUM_AI_CHANNELS, np.nan)
         try:
+            # A read takes the newest SAMPLES_PER_READ samples (see connect_daq).
+            # Just after the task starts or restarts fewer than that exist, and
+            # the read would reach before sample 0 (DAQmx error -200277).
+            if self.daq_task.in_stream.total_samp_per_chan_acquired < SAMPLES_PER_READ:
+                return no_reading
             data = self.daq_task.read(number_of_samples_per_channel=SAMPLES_PER_READ)
         except nidaqmx.DaqError as e:
-            # A buffer overflow (or similar) leaves the task unable to read
-            # again until it's restarted — without this, idle reads would
-            # stay broken for the rest of the run instead of recovering on
-            # the next poll.
+            # Restart so a task left unable to read recovers on the next poll
+            # instead of staying broken for the rest of the run.
             print(f"[Hardware] DAQ read failed, restarting task: {e}")
             try:
                 self.daq_task.stop()
                 self.daq_task.start()
             except nidaqmx.DaqError:
                 pass
-            return np.zeros(NUM_AI_CHANNELS)
+            return no_reading
 
         arr = np.array(data)                  # shape: (3, SAMPLES_PER_READ)
 

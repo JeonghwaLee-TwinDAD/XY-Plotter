@@ -56,7 +56,7 @@ from hardware import HardwareInterface
 
 # 3-way lap test modes -> (control port, sweep), shown as e.g. "C1 (AB)".
 _THREE_WAY_PORTS: Dict[str, Tuple[str, str]] = {"3way-C1": ("C1", "AB"), "3way-C2": ("C2", "CD")}
-_STEP_LINE_EXTRA = 1.0   # x-units the 3-way step line extends past each edge
+_STEP_LINE_EXTRA = 1.0   # x-units a lap reference line extends past each edge
 # The two sides of a lap curve: (overlay name, color, marker).
 _LAP_SIDES = (("up", BLUE, "o"), ("down", RED, "s"))
 
@@ -147,10 +147,11 @@ class TPI:
         # Between sweeps the indicators show live DAQ readings when the DAQ
         # is connected; otherwise they hold the last sweep values.
         self.plotter.idle_reader = self.hw.read_all_channels
-        # Panel lamp: "DAQ Ready" once the channels are connected, "Out of
-        # Tol" until then; "Acquiring" takes over automatically while a
-        # sweep is running (see XYPlotter.start()).
+        # Status lamp (toolbar): "DAQ Ready" when the DAQ is connected,
+        # "DAQ Offline" otherwise, "Acquiring" while a sweep runs — each with
+        # the hardware detail (device, where sweep data comes from).
         self.plotter.is_channels_ready = lambda: self.hw.daq_task is not None
+        self.plotter.hardware_detail = self.hw.status_detail
 
     # ------------------------------------------------------------------
     # Plotter lifecycle helpers
@@ -384,6 +385,18 @@ class TPI:
             f"int_{direction}_{test_id}", [x_int], [float(level)], pt, owner=test_id,
         )
 
+    def _draw_reference_line(self, test_id: int, x_a: float, x_b: float,
+                             level: float) -> Tuple[float, float]:
+        """Solid horizontal line at flow *level* through both lap edges,
+        extended _STEP_LINE_EXTRA past each (the chart's reference line).
+        Returns the edges as (lo, hi)."""
+        lo, hi = sorted((x_a, x_b))
+        xs = [lo - _STEP_LINE_EXTRA, hi + _STEP_LINE_EXTRA]
+        ys = [level, level]
+        line, = self.plotter.flow_ax.plot(xs, ys, color=INK, linewidth=1.2)
+        self.plotter.add_overlay_series(f"step_{test_id}", xs, ys, line, owner=test_id)
+        return lo, hi
+
     def _handle_lap_4way(self, test_id: int, data_xy: np.ndarray) -> str:
         result = an.analyse_lap(data_xy)
         intercepts: Dict[str, float] = {}       # "<test_id>_up/down" -> inches
@@ -395,6 +408,8 @@ class TPI:
 
         if not {"2_up", "2_down"}.issubset(intercepts):
             return ""
+        # Reference line at 0 gpm through both intercepts, as on the 3-way lap.
+        self._draw_reference_line(test_id, result.up.x_intercept_raw, result.down.x_intercept_raw, 0.0)
         summary = an.summarise_4way(intercepts)
         ann = self.plotter.flow_ax.annotate(
             f"4Way Lap Distance: {summary.distance:.3g} in",
@@ -422,11 +437,7 @@ class TPI:
 
         if r.measured:
             ax = self.plotter.flow_ax
-            lo, hi = sorted((r.x_neg_edge, r.x_pos_edge))
-            xs = [lo - _STEP_LINE_EXTRA, hi + _STEP_LINE_EXTRA]
-            ys = [r.step_flow, r.step_flow]
-            step_line, = ax.plot(xs, ys, color=INK, linewidth=1.2)
-            self.plotter.add_overlay_series(f"step_{test_id}", xs, ys, step_line, owner=test_id)
+            lo, hi = self._draw_reference_line(test_id, r.x_neg_edge, r.x_pos_edge, r.step_flow)
 
             # C1 label above the step, C2 below, so the two never start stacked.
             above = mode == "3way-C1"
