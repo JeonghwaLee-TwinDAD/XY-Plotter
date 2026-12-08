@@ -20,7 +20,13 @@ Key files
 - analysis.py — analysis for each test (lap chart method, no-load drift,
   pressure gain, leakage).
 - hardware.py — HardwareInterface: NI-DAQmx acquisition and simulated sweeps.
-- datalogger.py — DataLogger: writes each run to a timestamped CSV.
+- datalogger.py — DataLogger: writes each run's raw curves to a timestamped CSV;
+  ResultsLog: appends each test's values, limits and PASS/FAIL to results.csv.
+- backfill.py — adds results.csv rows for raw logs written before results were
+  logged, recomputed with the same analysis.
+- dashboard.py — builds dashboard.html (from dashboard_template.html): yield,
+  fails by test, trends and distributions against the limits, and each run's
+  curves. One offline file with the data embedded.
 - config.py — test sequence, limits, DAQ channels and simulation switches.
 - FG Sim Files/ — recorded sweeps replayed when SIMULATE_SWEEPS is on.
 - documents/ — reference patents, articles, validation reports and the original
@@ -42,3 +48,16 @@ Run
 .venv\Scripts\python main.py
 
 Enter the serial number, choose a test in the selector, then press Run (F8).
+
+Results and dashboard
+---------------------
+Each run (serial-number entry to window close) writes its raw curves to
+C:\_Data_Log\{P/N}_{S/N}_{YYYYMMDD_HHMMSS}.csv, and each finished test appends
+rows to C:\_Data_Log\results.csv under that file name (run_id): one row per
+measured value, with its limits, PASS/FAIL and whether the sweep was simulated.
+Set FLOW_GRIND_DATALOG_PATH to use another folder (e.g. while developing).
+
+.venv\Scripts\python backfill.py [--log-dir DIR] [--dry-run]
+.venv\Scripts\python dashboard.py [--log-dir DIR] [--out FILE]
+
+dashboard.html is written to the log folder unless --out is given.

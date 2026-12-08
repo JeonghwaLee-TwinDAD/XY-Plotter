@@ -6,6 +6,7 @@ All hardware limits, pass/fail thresholds, and test definitions live here.
 Edit this file to adapt the system to a new part number or test stand.
 """
 
+import os
 from dataclasses import dataclass
 from typing import Dict, Tuple
 
@@ -24,7 +25,10 @@ SCALE_FACTOR: Dict[str, float] = {
     "Y": 1.0,      # Hz → gpm
 }
 
-DATALOG_PATH: str = "C:\\_Data_Log\\"
+# Raw logs and results.csv go here.  Set FLOW_GRIND_DATALOG_PATH to write
+# somewhere else (e.g. a temp folder while developing).
+DATALOG_PATH: str = os.environ.get("FLOW_GRIND_DATALOG_PATH", "C:\\_Data_Log\\")
+RESULTS_FILE_NAME: str = "results.csv"   # one row per measured value, in DATALOG_PATH
 
 
 # ---------------------------------------------------------------------------
@@ -114,7 +118,8 @@ TEST_SEQUENCE: Dict[int, TestConfig] = {
 WINDOW_1_IDS = (0, 1)
 WINDOW_2_IDS = (2, 3, 4, 5)
 
-# test_ids whose data are written to the CSV datalog
-DATALOG_IDS = (2, 3, 4, 5)
+# test_ids whose data are written to the CSV datalog.  The 3-way sweeps (0, 1)
+# come last so the columns of older logs keep their position.
+DATALOG_IDS = (2, 3, 4, 5, 0, 1)
 # Derived from TEST_SEQUENCE — no need to maintain separately
 DATALOG_ID_NAMES: Dict[int, str] = {k: TEST_SEQUENCE[k].mode for k in DATALOG_IDS}

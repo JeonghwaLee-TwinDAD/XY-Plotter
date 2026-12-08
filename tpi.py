@@ -7,7 +7,7 @@ Responsibilities:
   • Own the test sequence (which IDs run under each cycle-menu selection).
   • Drive FlowGrindPlotter: load data, wait for acquisition, call sweep analysis.
   • Render analysis results back onto the plotter (annotations, text).
-  • Log results to CSV via DataLogger.
+  • Log raw curves (DataLogger) and each test's results (ResultsLog) to CSV.
 
 TPI does NOT reach into FlowGrindPlotter's internals; it uses the plotter's
 public API exclusively (get_series_xy, add_overlay_series, add_annotation).
@@ -23,6 +23,7 @@ from matplotlib.widgets import Button
 
 import analysis as an
 from config import (
+    DATALOG_IDS,
     LAP_DISPLAY_SHIFT,
     LEAK_DISPLAY_ZERO,
     PART_NUMBER,
@@ -32,7 +33,7 @@ from config import (
     WINDOW_1_IDS,
     WINDOW_2_IDS,
 )
-from datalogger import DataLogger
+from datalogger import DataLogger, ResultsLog, RunInfo
 from plotter import (
     BLUE,
     BLUE_SOFT,
@@ -140,6 +141,14 @@ class TPI:
         # Running text for the info box; accumulates across all tests
         self._result_text: str = ""
 
+        # A run is this session (one S/N): its results go to results.csv as
+        # each test finishes, and its curves to one raw log at the end, both
+        # under _run_id (the raw log's file name, fixed by the first result).
+        self._results_log = ResultsLog()
+        self._run_id: Optional[str] = None
+        self._run_curves: Dict[int, Dict[str, list]] = {}   # test_id -> curve for the raw log
+        self._finished_ids: set = set()                     # test_ids analysed this run
+
         self.plotter = self._make_plotter(update_interval=50)
         # Tag each reading on the Pressure/Flow cards with its test.
         self.plotter.series_labels = {tid: cfg.label for tid, cfg in TEST_SEQUENCE.items()}
@@ -215,6 +224,7 @@ class TPI:
         else:
             group = WINDOW_2_IDS
 
+        self._keep_all_curves()           # Start clears the plot
         self.plotter.clear()
         self._result_text = ""
         self._step_laps.clear()
@@ -279,10 +289,13 @@ class TPI:
     def postUUT(self) -> None:
         """Post-test teardown: save data, prompt operator, release fixture."""
         try:
+            self._results_log.flush()     # rows a locked results.csv held back
+            self._keep_all_curves()
             DataLogger().save(
-                series_data=self.plotter.series_data,
+                series_data=self._run_curves,
                 part_number=self.part_number,
                 serial_number=self.serial_number,
+                file_name=self._run_id,
             )
         finally:
             # Release the DAQ even if saving the datalog fails.
@@ -346,9 +359,48 @@ class TPI:
             result_text = self._handle_leakage(test_id, data_xy)
 
         self._append_result_text(result_text, mode)
+        self._keep_curve(test_id, finished=True)
         # Re-check label clearance now that this test's labels and result
         # line are on the plot.
         self.plotter.arrange_annotations()
+
+    # ------------------------------------------------------------------
+    # Run logging (results.csv rows and the raw log's curves)
+    # ------------------------------------------------------------------
+
+    def _log_result(self, mode: str, result: an.AnalysisResult) -> None:
+        """Append one finished test's measured values, limits and PASS/FAIL
+        to results.csv.  A logging error is printed, never raised, so it
+        can't stop the test or its results box."""
+        if self._run_id is None:          # the run's raw log gets this name too
+            self._run_id = DataLogger.file_name(self.part_number, self.serial_number)
+        run = RunInfo(
+            run_id=self._run_id, part_number=self.part_number,
+            serial_number=self.serial_number, test_stand=TEST_STAND_NUMBER,
+            simulated=self.hw.replays_sweeps,
+        )
+        try:
+            self._results_log.append(mode, result, run)
+        except Exception as exc:          # noqa: BLE001 — see docstring
+            print(f"[TPI] {mode}: results not logged: {exc}")
+
+    def _keep_curve(self, test_id: int, finished: bool) -> None:
+        """Keep *test_id*'s curve for the run's raw log.  Every Start clears
+        the plot, so otherwise the log would hold only the last Start's tests
+        (never the 3-way sweeps, which "All Sequence" doesn't run).  A
+        finished test's curve is replaced only by a later finished one; a
+        partial one (stopped part-way) is kept only if the test never finished."""
+        entry = self.plotter.series_data.get(test_id)
+        if test_id not in DATALOG_IDS or not entry or not entry["X"]:
+            return
+        if finished or test_id not in self._finished_ids:
+            self._run_curves[test_id] = {"X": list(entry["X"]), "Y": list(entry["Y"])}
+        if finished:
+            self._finished_ids.add(test_id)
+
+    def _keep_all_curves(self) -> None:
+        for test_id in DATALOG_IDS:
+            self._keep_curve(test_id, finished=False)
 
     # ------------------------------------------------------------------
     # Per-mode analysis + annotation helpers
@@ -411,6 +463,7 @@ class TPI:
         # Reference line at 0 gpm through both intercepts, as on the 3-way lap.
         self._draw_reference_line(test_id, result.up.x_intercept_raw, result.down.x_intercept_raw, 0.0)
         summary = an.summarise_4way(intercepts)
+        self._log_result("4wayLap", summary)
         ann = self.plotter.flow_ax.annotate(
             f"4Way Lap Distance: {summary.distance:.3g} in",
             xy=(summary.mid_x_raw, 0), xytext=(-60, 85),
@@ -430,6 +483,7 @@ class TPI:
         """
         r = an.analyse_lap_at_step(data_xy)
         self._step_laps[mode] = r
+        self._log_result(mode, r)
 
         for (direction, color, marker), reg in zip(_LAP_SIDES, (r.up, r.down)):
             if reg is not None:
@@ -462,6 +516,7 @@ class TPI:
 
     def _handle_no_load(self, test_id: int, data_xy: np.ndarray) -> str:
         r = an.analyse_no_load(data_xy, self.supply_press)
+        self._log_result("NoLoad", r)
 
         # (label, anchor x, anchor y, color, label offset in points, text alignment)
         for label, x, y, color, dx, dy, ha in (
@@ -482,6 +537,7 @@ class TPI:
 
     def _handle_pressure_gain(self, test_id: int, data_xy: np.ndarray) -> str:
         r = an.analyse_pressure_gain(data_xy, self.supply_press)
+        self._log_result("PG", r)
 
         pg_line, = self.plotter.ax.plot(
             [r.x_raw_lo, r.x_raw_hi], [r.y_lo, r.y_hi],
@@ -506,6 +562,7 @@ class TPI:
 
     def _handle_leakage(self, test_id: int, data_xy: np.ndarray) -> str:
         r = an.analyse_leakage(data_xy)
+        self._log_result("Leak", r)
 
         ann = self.plotter.flow_ax.annotate(
             f"Max Leakage: {r.max_leak:g} gpm",

@@ -153,6 +153,12 @@ class HardwareInterface:
         print(f"[Hardware] DAQ task started — Position, Flow, Pressure ({DAQ_DEVICE}/ai0:2).")
         print("[Hardware] Connected to Test Stand DAQ/PLC.")
 
+    @property
+    def replays_sweeps(self) -> bool:
+        """True when test sweeps replay the FG Sim Files CSVs instead of
+        reading the DAQ: SIMULATE_SWEEPS is on, or no DAQ task is connected."""
+        return SIMULATE_SWEEPS or self.daq_task is None
+
     def status_detail(self) -> str:
         """One line for the status lamp: DAQ state and where sweep data comes from."""
         if SIMULATION:
@@ -161,8 +167,7 @@ class HardwareInterface:
             daq = f"{DAQ_DEVICE}/ai0:2 at {SAMPLE_RATE} Hz"
         else:
             daq = f"{DAQ_DEVICE} not connected"
-        replay = SIMULATE_SWEEPS or self.daq_task is None          # same rule as sweep_spool
-        return f"{daq} · sweeps {'replay simulation files' if replay else 'read the DAQ'}"
+        return f"{daq} · sweeps {'replay simulation files' if self.replays_sweeps else 'read the DAQ'}"
 
     def disconnect_daq(self, quiet: bool = False) -> None:
         """Stop and close the DAQ task.  Safe to call more than once; the
@@ -308,7 +313,7 @@ class HardwareInterface:
         def _sweep_task() -> None:
             self.set_valve_mode(mode)
 
-            if SIMULATE_SWEEPS or self.daq_task is None:
+            if self.replays_sweeps:
                 csv_rel = sim_file or (TEST_SEQUENCE[test_id].sim_file if test_id in TEST_SEQUENCE else None)
                 if csv_rel is None:
                     print(f"[Hardware] No simulation CSV configured for test_id={test_id} ({mode}).")
