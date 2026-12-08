@@ -1,7 +1,7 @@
 """
 analysis.py
 -----------
-Pure analysis functions for each FlowGrind test mode.
+Pure analysis functions for each Flow Grind test mode.
 
 All functions operate on raw numpy arrays and return structured result
 dataclasses.  No matplotlib, no hardware, no global state — these are

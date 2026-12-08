@@ -1,7 +1,7 @@
 """
 hardware.py
 -----------
-Hardware abstraction layer for the FlowGrind test system.
+Hardware abstraction layer for the Flow Grind test system.
 
 Responsible for setting up test stand valves, sweeping the spool, and
 reading back live sensors (Encoder, Flow Meter, Pressure Transducers).

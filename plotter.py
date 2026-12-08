@@ -1,8 +1,8 @@
 """
 plotter.py
 ----------
-XYPlotter — a reusable, thread-safe live XY plotting window built on a
-matplotlib GUI timer.
+FlowGrindPlotter — the Flow Grind test stand's live XY plotting window,
+thread-safe and built on a matplotlib GUI timer.
 
 Threading model (mirrors a LabVIEW QMH + Producer/Consumer):
   • Producer  — any thread (e.g. HardwareInterface.sweep_spool) pushes
@@ -22,7 +22,7 @@ Module layout:
   2. Widget styling (buttons, indicator cards)
   3. Pixel-pinned layout (widgets keep a fixed pixel size across resizes)
   4. Toolbar add-ons (status lamp, plot-loop timing)
-  5. XYPlotter
+  5. FlowGrindPlotter
 """
 
 from __future__ import annotations
@@ -383,15 +383,15 @@ def _add_toolbar_label(toolbar, color: str = INK):
 
 
 # ===========================================================================
-# 5. XYPlotter
+# 5. FlowGrindPlotter
 # ===========================================================================
 # Series IDs routed to the primary (pressure) axis rather than the flow axis.
-# Override by passing pressure_series_ids to XYPlotter.__init__().
+# Override by passing pressure_series_ids to FlowGrindPlotter.__init__().
 _DEFAULT_PRESSURE_IDS: frozenset = frozenset({3, 4})
 
-_WINDOW_TITLE = "FlowGrind - XY Plotter"
+_WINDOW_TITLE = "Flow Grind"
 
-# Status lamp states (see XYPlotter.set_daq_status).
+# Status lamp states (see FlowGrindPlotter.set_daq_status).
 _LAMP_COLORS: Dict[str, str] = {
     "Acquiring":   BLUE,
     "DAQ Ready":   GREEN,
@@ -423,7 +423,7 @@ _DRAW_HEADROOM = 1.5
 # each refresh costs a full redraw, and 2 Hz is easy to read.
 _IDLE_READ_S = 0.5
 
-# Annotation placement (see XYPlotter.arrange_annotations).
+# Annotation placement (see FlowGrindPlotter.arrange_annotations).
 _LABEL_GAP_PX = 6      # minimum clearance between a label and other text
 _DATA_PAD_PX  = 6      # data within this distance of a label counts as covered (allows for marker size / line width)
 _MIN_ARROW_PX = 20     # keep at least this gap between a label and its point
@@ -441,7 +441,7 @@ LabelLayout = Tuple[Tuple[float, float], str, str]         # (xyann offset in po
 
 
 class _LabelCandidate(NamedTuple):
-    """One scored label position (see XYPlotter._place_label)."""
+    """One scored label position (see FlowGrindPlotter._place_label)."""
     tier:    int        # 0 clean + original direction, 1 clean, 2 original direction + no clash, 3 other
     clashes: int        # leaves the plot (1) + overlapped text boxes
     covered: int        # plotted points / line samples under the label
@@ -491,7 +491,7 @@ def _keep_header(text: str) -> str:
     return "\n".join(kept) + "\n"
 
 
-class XYPlotter:
+class FlowGrindPlotter:
     """Live XY plotter with a QMH-style background command loop."""
 
     # ------------------------------------------------------------------

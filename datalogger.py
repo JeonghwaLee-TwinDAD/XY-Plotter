@@ -3,7 +3,7 @@ datalogger.py
 -------------
 DataLogger — writes acquired test data to timestamped CSV files.
 
-Isolated from TPI and XYPlotter so it can be unit-tested independently
+Isolated from TPI and FlowGrindPlotter so it can be unit-tested independently
 and swapped for a database writer without touching test logic.
 """
 
@@ -32,7 +32,7 @@ class DataLogger:
         Collate the logged series, pad to equal length, write CSV.
 
         Args:
-            series_data:   XYPlotter.series_data dict.
+            series_data:   FlowGrindPlotter.series_data dict.
             part_number:   e.g. ``"28010712-105"``.
             serial_number: operator-entered serial; used in filename.
 

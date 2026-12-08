@@ -1,7 +1,7 @@
 """
 main.py
 -------
-Entry point for the FlowGrind test system.
+Entry point for the Flow Grind test system.
 
 Runs the full test sequence (3-way lap, 4-way lap, No Load, Pressure Gain,
 Leakage) in a single window. The cycle menu picks which group of test IDs

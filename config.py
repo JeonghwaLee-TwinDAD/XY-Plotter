@@ -1,7 +1,7 @@
 """
 config.py
 ---------
-Central configuration for the FlowGrind test system.
+Central configuration for the Flow Grind test system.
 All hardware limits, pass/fail thresholds, and test definitions live here.
 Edit this file to adapt the system to a new part number or test stand.
 """
@@ -102,12 +102,12 @@ class TestConfig:
 
 
 TEST_SEQUENCE: Dict[int, TestConfig] = {
-    0: TestConfig(0, "3way-C1",  "FlowGrind - 3way Lap",      "FG Sim Files/3way_AB.csv", "3-Way C1"),
-    1: TestConfig(1, "3way-C2",  "FlowGrind - 3way Lap",      "FG Sim Files/3way_CD.csv", "3-Way C2"),
-    2: TestConfig(2, "4wayLap",  "FlowGrind - 4way Lap",      "FG Sim Files/4way_AB.csv", "4-Way"),
-    3: TestConfig(3, "NoLoad",   "FlowGrind - No Load Drift", "FG Sim Files/NoLoad.csv",  "No Load"),
-    4: TestConfig(4, "PG",       "FlowGrind - Pressure Gain", "FG Sim Files/PG.csv",      "PG"),
-    5: TestConfig(5, "Leak",     "FlowGrind - Leakage",       "FG Sim Files/Leak.csv",    "Leak"),
+    0: TestConfig(0, "3way-C1",  "Flow Grind - 3way Lap",      "FG Sim Files/3way_AB.csv", "3-Way C1"),
+    1: TestConfig(1, "3way-C2",  "Flow Grind - 3way Lap",      "FG Sim Files/3way_CD.csv", "3-Way C2"),
+    2: TestConfig(2, "4wayLap",  "Flow Grind - 4way Lap",      "FG Sim Files/4way_AB.csv", "4-Way"),
+    3: TestConfig(3, "NoLoad",   "Flow Grind - No Load Drift", "FG Sim Files/NoLoad.csv",  "No Load"),
+    4: TestConfig(4, "PG",       "Flow Grind - Pressure Gain", "FG Sim Files/PG.csv",      "PG"),
+    5: TestConfig(5, "Leak",     "Flow Grind - Leakage",       "FG Sim Files/Leak.csv",    "Leak"),
 }
 
 # Which test_ids belong to window 1 vs window 2

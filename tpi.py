@@ -5,11 +5,11 @@ TPI — test program interface / orchestrator.
 
 Responsibilities:
   • Own the test sequence (which IDs run under each cycle-menu selection).
-  • Drive XYPlotter: load data, wait for acquisition, call sweep analysis.
+  • Drive FlowGrindPlotter: load data, wait for acquisition, call sweep analysis.
   • Render analysis results back onto the plotter (annotations, text).
   • Log results to CSV via DataLogger.
 
-TPI does NOT reach into XYPlotter's internals; it uses the plotter's
+TPI does NOT reach into FlowGrindPlotter's internals; it uses the plotter's
 public API exclusively (get_series_xy, add_overlay_series, add_annotation).
 """
 
@@ -46,7 +46,7 @@ from plotter import (
     PURPLE_SOFT,
     RED,
     RED_SOFT,
-    XYPlotter,
+    FlowGrindPlotter,
     pin_axes_flush,
     recolor_button,
     style_button,
@@ -127,7 +127,7 @@ class CycleButton:
 
 
 class TPI:
-    """Test orchestrator for the FlowGrind spool-valve test system."""
+    """Test orchestrator for the Flow Grind spool-valve test system."""
 
     def __init__(self) -> None:
         self.supply_press: float = SUPPLY_PRESSURE
@@ -157,9 +157,9 @@ class TPI:
     # Plotter lifecycle helpers
     # ------------------------------------------------------------------
 
-    def _make_plotter(self, update_interval: int) -> XYPlotter:
-        p = XYPlotter(update_interval=update_interval)
-        p.set_window_title(f"FlowGrind | Test Stand: {TEST_STAND_NUMBER}")
+    def _make_plotter(self, update_interval: int) -> FlowGrindPlotter:
+        p = FlowGrindPlotter(update_interval=update_interval)
+        p.set_window_title(f"Flow Grind | Test Stand: {TEST_STAND_NUMBER}")
         p.set_part_info(self.part_number, self.serial_number)
         p.part_text.set_text(self._result_text)
 
@@ -250,7 +250,7 @@ class TPI:
 
     def preUUT(self) -> None:
         """Part-level setup before the first test run."""
-        print(f"\n--- FlowGrind Setup | P/N: {self.part_number} ---")
+        print(f"\n--- Flow Grind Setup | P/N: {self.part_number} ---")
         self.serial_number = input("Enter Serial Number: ").strip()
         self.plotter.set_part_info(self.part_number, self.serial_number)
 
