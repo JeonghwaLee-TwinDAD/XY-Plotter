@@ -34,18 +34,32 @@ Key files
 
 Requirements
 ------------
-- Python 3.10+
+- Python 3.10+ (environment.yml uses 3.14)
 - numpy, matplotlib, PyQt6 (Qt window; without PyQt6 matplotlib falls back to Tk)
-- nidaqmx 1.5+ and NI-DAQmx drivers for live acquisition
+- scipy (analysis) and pandas (logging)
+- nidaqmx 1.5+ (needed even when fully simulated) and the NI-DAQmx driver for
+  live acquisition
 
 Install
 -------
+With Anaconda or Miniconda, in this folder:
+
+conda env create -f environment.yml
+conda activate xy-plotter
+
+After environment.yml changes, update the environment with
+conda env update -f environment.yml
+
+Without conda:
+
 python -m venv .venv
-.venv\Scripts\python -m pip install numpy matplotlib PyQt6 nidaqmx
+.venv\Scripts\python -m pip install numpy matplotlib PyQt6 scipy pandas nidaqmx
 
 Run
 ---
-.venv\Scripts\python main.py
+With the environment active:
+
+python main.py
 
 Enter the serial number, choose a test in the selector, then press Run (F8).
 
@@ -57,7 +71,7 @@ rows to C:\_Data_Log\results.csv under that file name (run_id): one row per
 measured value, with its limits, PASS/FAIL and whether the sweep was simulated.
 Set FLOW_GRIND_DATALOG_PATH to use another folder (e.g. while developing).
 
-.venv\Scripts\python backfill.py [--log-dir DIR] [--dry-run]
-.venv\Scripts\python dashboard.py [--log-dir DIR] [--out FILE]
+python backfill.py [--log-dir DIR] [--dry-run]
+python dashboard.py [--log-dir DIR] [--out FILE]
 
 dashboard.html is written to the log folder unless --out is given.

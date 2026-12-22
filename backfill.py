@@ -14,7 +14,7 @@ cut short) or repeats, bit for bit, a curve in another log — no real
 measurement does that.  Otherwise it is left blank (not known).
 
 Usage:
-    .venv\\Scripts\\python backfill.py [--log-dir DIR] [--test-stand NAME] [--dry-run]
+    python backfill.py [--log-dir DIR] [--test-stand NAME] [--dry-run]
 """
 
 from __future__ import annotations

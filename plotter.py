@@ -39,6 +39,7 @@ from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
 from matplotlib.text import Text
+from matplotlib.ticker import FixedLocator
 from matplotlib.transforms import Bbox
 from matplotlib.widgets import Button
 
@@ -604,20 +605,29 @@ class FlowGrindPlotter:
 
     def _build_axes(self) -> None:
         """Pressure axis (left), flow axis (right), quadrant labels,
-        reference lines, and the live-point markers."""
+        reference lines, and the live-point markers.
+
+        Every axis autoscales to what is drawn (see _autoscale).  The config
+        ranges (±STROKE, ±SUPPLY_PRESSURE, ±FLOW_LIMIT) are only the view of
+        the empty plot until the first samples arrive."""
         ax = self.ax
         ax.set_xlabel("Spool Position (in)")
-        ax.set_xlim(-STROKE, STROKE)
-        ax.set_xticks(np.arange(-STROKE, STROKE, STROKE / 4))
         ax.set_ylabel("Pressure (psi)")
-        ax.set_ylim(-SUPPLY_PRESSURE, SUPPLY_PRESSURE)
-        ax.set_yticks(np.arange(-SUPPLY_PRESSURE, SUPPLY_PRESSURE, SUPPLY_PRESSURE / 3))
 
         self.flow_ax: Axes = ax.twinx()
         self.flow_ax.set_ylabel("Flow (gpm)")
-        self.flow_ax.set_ylim(-FLOW_LIMIT, FLOW_LIMIT)
-        self.flow_ax.set_yticks(np.linspace(-FLOW_LIMIT, FLOW_LIMIT, 5))
         self.flow_ax.grid(False)
+        self._show_default_view()
+
+        # Lap fit-band guides at ±10 % and ±30 % of FLOW_LIMIT, drawn as minor
+        # gridlines rather than lines: an axhline counts toward the data
+        # limits and would hold the autoscaled flow axis open to ±3 gpm.
+        # A guide outside the view is simply not drawn.
+        self.flow_ax.yaxis.set_minor_locator(
+            FixedLocator([sign * FLOW_LIMIT * frac for frac in (0.1, 0.3) for sign in (1, -1)]))
+        self.flow_ax.yaxis.remove_overlapping_locs = False   # keep a guide that lands on a major tick
+        self.flow_ax.tick_params(axis="y", which="minor", length=0)
+        self.flow_ax.grid(True, axis="y", which="minor", color=GRID, linestyle="--", linewidth=1)
 
         # Disable the toolbar's "x=... y=..." cursor readout — the indicators
         # and live markers cover that need.
@@ -629,10 +639,6 @@ class FlowGrindPlotter:
             ax.annotate(label, xy=(x, y), xycoords="axes fraction",
                         fontsize=14, fontweight="bold", color=GREY,
                         ha="center", va="center")
-
-        for frac in (0.1, 0.3):
-            self.flow_ax.axhline(y= FLOW_LIMIT * frac, color=GRID, linestyle="--", linewidth=1)
-            self.flow_ax.axhline(y=-FLOW_LIMIT * frac, color=GRID, linestyle="--", linewidth=1)
 
         # Live tracking dots for the newest sample of the active sweep
         self.live_point_ax, = ax.plot([], [], marker="o", color=RED, markersize=5, zorder=10)
@@ -803,6 +809,7 @@ class FlowGrindPlotter:
             for sid in self.lines:
                 self._redraw_line(sid)
             self._show_live_sample(*newest)
+            self._autoscale()
         elif not self.is_running:
             self._poll_idle()
 
@@ -954,6 +961,7 @@ class FlowGrindPlotter:
         self._display_offsets.clear()
         self._overlay_owner.clear()
         self._live_zero.clear()
+        self._show_default_view()
 
         for ann in self.dynamic_annotations:
             try:
@@ -997,6 +1005,7 @@ class FlowGrindPlotter:
             self._overlay_owner.pop(key, None)
         else:
             self._overlay_owner[key] = owner
+        self._autoscale()
 
     def add_annotation(self, ann: plt.Annotation) -> None:
         """Register a dynamic annotation for lifecycle management.  One
@@ -1023,6 +1032,7 @@ class FlowGrindPlotter:
         for sid in self.lines:
             if self._owner_of(sid) == owner:
                 self._redraw_line(sid)
+        self._autoscale()
         self.fig.canvas.draw_idle()
 
     def zero_series_live(
@@ -1063,6 +1073,30 @@ class FlowGrindPlotter:
             line.set_data([x + dx for x in entry["X"]], [y + dy for y in entry["Y"]])
         else:
             line.set_data(entry["X"], entry["Y"])
+
+    def _show_default_view(self) -> None:
+        """The empty plot's view (±STROKE, ±SUPPLY_PRESSURE, ±FLOW_LIMIT),
+        with autoscaling left on so the first samples replace it.  An axis
+        that gets no data in a run keeps this view."""
+        self.ax.set_xlim(-STROKE, STROKE, auto=True)
+        self.ax.set_ylim(-SUPPLY_PRESSURE, SUPPLY_PRESSURE, auto=True)
+        self.flow_ax.set_ylim(-FLOW_LIMIT, FLOW_LIMIT, auto=True)
+        for axes in (self.ax, self.flow_ax):
+            # Forget cleared curves, or a pending autoscale brings their range back.
+            axes.relim()
+
+    def _autoscale(self) -> None:
+        """Fit every axis to what is drawn, display shifts included: x to the
+        curves on both axes (they share it), each y axis to its own curves.
+        An axis with nothing on it keeps its range.  Autoscaling is switched
+        back on first, so a toolbar pan or zoom lasts until the plot next
+        changes (new samples, overlays or a display shift)."""
+        both = (self.ax, self.flow_ax)
+        for axes in both:
+            axes.relim()             # set_data does not update the data limits
+            axes.set_autoscale_on(True)
+        for axes in both:            # only after both relims: the shared x uses both
+            axes.autoscale_view()
 
     def arrange_annotations(self) -> None:
         """

@@ -1,0 +1,20 @@
+# Conda environment for Flow Grind.
+#   conda env create -f environment.yml      # first time
+#   conda env update -f environment.yml      # after this file changes
+#   conda activate xy-plotter
+# The live DAQ path also needs the NI-DAQmx driver, which is installed
+# separately from NI, not from this file.
+name: xy-plotter
+channels:
+  - defaults
+dependencies:
+  - python=3.14
+  - pip
+  - pip:
+    - numpy>=2.4
+    - matplotlib>=3.10
+    - PyQt6>=6.11          # Qt window; without it matplotlib falls back to Tk
+    - scipy>=1.17          # analysis.py
+    - pandas>=3.0          # datalogger.py
+    - nidaqmx>=1.5         # imported by hardware.py even when fully simulated
+    - pyinstaller>=6.20    # exe builds only

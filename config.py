@@ -18,8 +18,8 @@ SIMULATION: bool = False            # True → no DAQ task at all (idle indicato
 SIMULATE_SWEEPS: bool = True        # True → test sweeps replay the CSV files in FG Sim Files/, regardless of SIMULATION (live DAQ is still used for idle indicator reads between tests)
 
 SUPPLY_PRESSURE: float  = 3000.0       # psi
-STROKE: float           = 10.0         # thousandths of an inch (plot x-axis half-range)
-FLOW_LIMIT: float       = 10.0         # gpm (plot y-axis half-range)
+STROKE: float           = 10.0         # thousandths of an inch (sweep half-range; x half-range of the empty plot — the axes autoscale to the data)
+FLOW_LIMIT: float       = 10.0         # gpm (lap fit-band scale; flow half-range of the empty plot)
 SCALE_FACTOR: Dict[str, float] = {
     "X": 0.0025,   # encoder counts → inches
     "Y": 1.0,      # Hz → gpm

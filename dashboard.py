@@ -10,7 +10,7 @@ It shows valves tested, first-pass yield, fails by test, a trend and
 distribution per test against its limits, and every run with its raw curves.
 
 Usage:
-    .venv\\Scripts\\python dashboard.py [--log-dir DIR] [--out FILE]
+    python dashboard.py [--log-dir DIR] [--out FILE]
 
 --out defaults to dashboard.html in the log folder.  Raw logs without rows in
 results.csv are not shown: run backfill.py to add them.
