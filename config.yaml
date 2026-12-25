@@ -1,0 +1,88 @@
+# Flow Grind configuration — the only place the app's settings live.
+#
+# config.py has no values of its own: it loads every setting below at
+# startup.  Every key is required; a missing key, an unknown key or a value
+# of the wrong type stops the app with a list of the problems (a typo must
+# never silently change a limit).  Each key is the lower-case name of the
+# constant the code uses (limits.leakage_max → config.LEAKAGE_MAX).
+#
+# Where it is read from, first found wins:
+#   1. the file named by the FLOW_GRIND_CONFIG environment variable
+#   2. config.yaml next to the exe (PyInstaller build)
+#   3. config.yaml next to config.py
+#   4. config.yaml bundled in the exe
+
+hardware:
+  simulation: false          # true → no DAQ task at all (idle indicators read zeros)
+  simulate_sweeps: true      # true → test sweeps replay FG Sim Files/*.csv
+  supply_pressure: 3000.0    # psi
+  stroke: 10.0               # sweep half-range; x half-range of the plot
+  flow_limit: 10.0           # gpm; lap fit-band scale and flow half-range of the plot
+  scale_factor:
+    X: 0.0025                # encoder counts → inches
+    Y: 1.0                   # Hz → gpm
+
+daq:
+  daq_device: PXI_4300       # NI MAX device name (PXIe-4300); channels ai0 Position, ai1 Flow, ai2 Pressure
+  sample_rate: 1000          # Hz
+  samples_per_read: 10       # samples per channel averaged per read (10 → 10 ms at 1000 Hz)
+
+sweep:
+  sweep_steps: 200           # position steps of a linear sweep (No Load, PG, Leak)
+  sweep_step_delay: 0.010    # s per linear-sweep step (nominal; the live loop does not pace itself yet)
+  lap_profile_dt: 0.04       # s per lap-profile step (3-way and 4-way lap)
+  lap_null_band: 1.0         # the lap profile crosses ±this slowly, x-axis units
+  lap_rate_far: 2.0          # lap-profile speed outside the null band, x-axis units/s
+  lap_rate_close: 0.5        # lap-profile speed inside the null band, x-axis units/s
+  sim_csv_step_delay: 0.03   # s between replayed sim CSV points
+
+part:
+  part_number: "28010712-105"
+  test_stand_number: "FGV2-001"
+  auto_serial_number: true   # true → S/N is SN{YYYYMMDDHHMMSS}; false → typed on the console
+
+display:
+  autoscale: false           # true → axes fit the data; false → fixed at ±stroke, ±supply_pressure, ±flow_limit
+  leak_display_zero: true    # draw the leakage sweep with its low point on 0 gpm (display only)
+  lap_display_shift: true    # draw each 3-way sweep with its down edge at (0, 0) (display only)
+
+logging:
+  datalog_path: 'C:\_Data_Log\'   # the FLOW_GRIND_DATALOG_PATH environment variable overrides this
+  results_file_name: results.csv
+  # Raw-log column order (test IDs).  Do not reorder: older logs rely on the
+  # column positions.  The 3-way tests (0, 1) come last for that reason.
+  datalog_ids: [2, 3, 4, 5, 0, 1]
+
+limits:
+  lap_condition: 0.00034          # inches of overlap (3-way C1 and C2)
+  overlap_condition: 0.3          # 3-way C1 overlap upper bound
+  lab_displacement_max: 0.0006    # dS upper bound (warning only)
+  lab_displacement_min: 0.0003    # dS lower bound (warning only)
+  no_load_drift_max: 850.0        # psi
+  no_load_drift_min: 150.0        # psi
+  leakage_max: 0.04               # gpm
+  pressure_gain_min: 300.0        # psi/inch
+  pressure_gain_x_scale: 0.05     # encoder counts → thou (PG test only)
+  neutral_pressure_max: 2500.0    # psi
+  neutral_pressure_min: 1000.0    # psi
+  supply_pressure_tolerance: 25.0 # psi
+
+lap:
+  lap_fit_band: [0.1, 0.35]   # tangent fit band, fractions of flow_limit above/below the reference flow
+  lap_step_window: 1.0       # half-width around x = 0 used to find the flat step, x-axis units
+  lap_step_min_points: 3     # fewer samples in the window → step not found, lap not measured
+
+# Test sequence.  id is the series ID everywhere (plot series, datalog
+# column, results).  mode must be one the code knows (3way-C1, 3way-C2,
+# 4wayLap, NoLoad, PG, Leak): adding a test also needs code — see CLAUDE.md.
+# title, sim_file and label can be edited freely.
+tests:
+  test_sequence:
+    - {id: 0, mode: 3way-C1, title: "Flow Grind - 3way Lap",      sim_file: "FG Sim Files/3way_AB.csv", label: "3-Way C1"}
+    - {id: 1, mode: 3way-C2, title: "Flow Grind - 3way Lap",      sim_file: "FG Sim Files/3way_CD.csv", label: "3-Way C2"}
+    - {id: 2, mode: 4wayLap, title: "Flow Grind - 4way Lap",      sim_file: "FG Sim Files/4way_AB.csv", label: "4-Way"}
+    - {id: 3, mode: NoLoad,  title: "Flow Grind - No Load Drift", sim_file: "FG Sim Files/NoLoad.csv",  label: "No Load"}
+    - {id: 4, mode: PG,      title: "Flow Grind - Pressure Gain", sim_file: "FG Sim Files/PG.csv",      label: "PG"}
+    - {id: 5, mode: Leak,    title: "Flow Grind - Leakage",       sim_file: "FG Sim Files/Leak.csv",    label: "Leak"}
+  window_1_ids: [0, 1]        # "3-Way Lap" selector group
+  window_2_ids: [2, 3, 4, 5]  # "All Sequence" selector group

@@ -15,6 +15,7 @@ public API exclusively (get_series_xy, add_overlay_series, add_annotation).
 
 from __future__ import annotations
 
+import time
 from typing import Dict, Optional, Tuple
 
 import matplotlib.pyplot as plt
@@ -23,6 +24,7 @@ from matplotlib.widgets import Button
 
 import analysis as an
 from config import (
+    AUTO_SERIAL_NUMBER,
     DATALOG_IDS,
     LAP_DISPLAY_SHIFT,
     LEAK_DISPLAY_ZERO,
@@ -34,6 +36,7 @@ from config import (
     WINDOW_2_IDS,
 )
 from datalogger import DataLogger, ResultsLog, RunInfo
+from settings_dialog import show_settings_menu
 from plotter import (
     BLUE,
     BLUE_SOFT,
@@ -173,6 +176,7 @@ class TPI:
         p.part_text.set_text(self._result_text)
 
         p.btn_run.on_clicked(self._on_restart)
+        p.on_settings = self._open_settings
         p.fig.canvas.mpl_connect("close_event", self._on_window_close)
         p.fig.canvas.mpl_connect("key_press_event", self._on_key)
 
@@ -195,6 +199,16 @@ class TPI:
         )
 
         return p
+
+    def _open_settings(self) -> None:
+        """Settings button: menu of Configuration (config.yaml editor; saved
+        changes apply on the next start) and Test Profile (spool position
+        vs. time).  Not while a test runs."""
+        if self._is_executing:
+            print("[Settings] not available while a test is running")
+            return
+        show_settings_menu(self.plotter.fig, self.plotter.btn_settings.ax, self.hw.sweep_profile,
+                           plot_ax=self.plotter.ax)
 
     def _on_window_close(self, _event) -> None:
         self.postUUT()
@@ -261,7 +275,13 @@ class TPI:
     def preUUT(self) -> None:
         """Part-level setup before the first test run."""
         print(f"\n--- Flow Grind Setup | P/N: {self.part_number} ---")
-        self.serial_number = input("Enter Serial Number: ").strip()
+        if AUTO_SERIAL_NUMBER:
+            # SN + local time to the second: unique per session, and free of
+            # "_" so the raw log's name stays {P/N}_{S/N}_{YYYYMMDD_HHMMSS}.csv.
+            self.serial_number = time.strftime("SN%Y%m%d%H%M%S")
+            print(f"Serial Number: {self.serial_number} (auto)")
+        else:
+            self.serial_number = input("Enter Serial Number: ").strip()
         self.plotter.set_part_info(self.part_number, self.serial_number)
 
     def execute(self, test_id: int) -> None:

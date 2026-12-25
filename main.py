@@ -13,10 +13,12 @@ Gain, or Leakage.
 #matplotlib.use('WebAgg')
 import matplotlib.pyplot as plt
 
+import config
 from tpi import TPI
 
 
 def main() -> None:
+    print(f"[Config] {config.CONFIG_PATH}")
     tpi = TPI()
 
     try:

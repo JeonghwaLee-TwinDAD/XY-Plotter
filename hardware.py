@@ -6,7 +6,7 @@ Hardware abstraction layer for the Flow Grind test system.
 Responsible for setting up test stand valves, sweeping the spool, and
 reading back live sensors (Encoder, Flow Meter, Pressure Transducers).
 
-DAQ channel mapping — named aliases on DAQ_DEVICE (PXI_4300, configured in NI MAX)
+DAQ channel mapping — named aliases on DAQ_DEVICE (config.yaml daq.daq_device, set up in NI MAX)
 -----------------------------------------------------------------------------------
   Position — PXI_4300/ai0  (linear pot / encoder voltage → X axis)
   Flow     — PXI_4300/ai1  (flow transducer voltage     → Y axis, flow tests)
@@ -25,14 +25,24 @@ import numpy as np
 import nidaqmx
 from nidaqmx.constants import AcquisitionType, OverwriteMode, ReadRelativeTo
 
-from config import FLOW_LIMIT, SIMULATION, SIMULATE_SWEEPS, STROKE, SUPPLY_PRESSURE, TEST_SEQUENCE
-
-# ---------------------------------------------------------------------------
-# DAQ timing constants
-# ---------------------------------------------------------------------------
-DAQ_DEVICE       = "PXI_4300"   # NI MAX device name (PXIe-4300); was "Dev1"
-SAMPLE_RATE      = 1000   # Hz
-SAMPLES_PER_READ = 10     # samples per channel per read (= 10 ms per chunk)
+from config import (
+    DAQ_DEVICE,            # NI MAX device name; DAQ timing and sweep settings come from config.yaml
+    FLOW_LIMIT,
+    LAP_NULL_BAND,
+    LAP_PROFILE_DT,
+    LAP_RATE_CLOSE,
+    LAP_RATE_FAR,
+    SAMPLE_RATE,
+    SAMPLES_PER_READ,
+    SIM_CSV_STEP_DELAY,
+    SIMULATE_SWEEPS,
+    SIMULATION,
+    STROKE,
+    SUPPLY_PRESSURE,
+    SWEEP_STEP_DELAY,
+    SWEEP_STEPS,
+    TEST_SEQUENCE,
+)
 
 NUM_AI_CHANNELS  = 3
 
@@ -41,17 +51,6 @@ NUM_AI_CHANNELS  = 3
 _CH_POSITION = 0   # "Position" — <DAQ_DEVICE>/ai0
 _CH_FLOW     = 1   # "Flow"     — <DAQ_DEVICE>/ai1
 _CH_PRESSURE = 2   # "Pressure" — <DAQ_DEVICE>/ai2
-
-# ---------------------------------------------------------------------------
-# Hardware sweep & simulation playback parameters
-# ---------------------------------------------------------------------------
-_SWEEP_STEPS        = 200        # position increments per sweep pass
-_SWEEP_STEP_DELAY   = 0.010      # seconds between steps (controls sweep speed)
-_LAP_PROFILE_DT     = 0.04       # position resolution for 3way/4way lap profiles
-                                 # (coarser than _SWEEP_STEP_DELAY so the lap
-                                 # sweep — which ramps over a wider span — doesn't
-                                 # generate ~6x more points/redraws than other tests)
-_SIM_CSV_STEP_DELAY = 0.03       # seconds between replayed CSV points
 
 
 def _resolve_sim_path(rel_path: str) -> Path:
@@ -90,6 +89,14 @@ def _load_sim_csv(rel_path: str) -> List[Tuple[float, float]]:
                 continue
             samples.append((x, y))
     return samples
+
+
+def sim_replay_profile(rel_path: str) -> Tuple[np.ndarray, np.ndarray]:
+    """(time s, spool position) of a simulation CSV as sweep_spool replays
+    it: one sample every SIM_CSV_STEP_DELAY."""
+    samples = _load_sim_csv(rel_path)
+    xs = np.array([x for x, _y in samples], dtype=float)
+    return np.arange(len(xs)) * SIM_CSV_STEP_DELAY, xs
 
 
 class HardwareInterface:
@@ -284,6 +291,24 @@ class HardwareInterface:
 
         return np.array(values)
 
+    def sweep_profile(self, mode: str) -> Tuple[np.ndarray, np.ndarray]:
+        """(time s, target spool position) of the live sweep for *mode*:
+        the lap tests ramp at LAP_RATE_FAR to the null band (±LAP_NULL_BAND),
+        cross it at LAP_RATE_CLOSE and ramp at LAP_RATE_FAR to the end; the
+        others are a linear STROKE → −STROKE sweep of SWEEP_STEPS steps.
+        Times are nominal (one step per LAP_PROFILE_DT or SWEEP_STEP_DELAY):
+        the live loop does not pace itself yet."""
+        if mode in ("3way-C1", "3way-C2", "4wayLap"):
+            targets = self._build_profile(
+                STROKE, LAP_NULL_BAND, -LAP_NULL_BAND, -STROKE,
+                LAP_RATE_FAR, LAP_RATE_CLOSE, "decreasing", LAP_PROFILE_DT
+            )
+            step = LAP_PROFILE_DT
+        else:
+            targets = np.linspace(STROKE, -STROKE, SWEEP_STEPS + 1)
+            step = SWEEP_STEP_DELAY
+        return np.arange(len(targets)) * step, targets
+
     def set_valve_mode(self, mode: str) -> None:
         """Configure test stand valves/solenoids for the requested test mode."""
         print(f"[Hardware] Setting valve configuration to: {mode}")
@@ -335,20 +360,13 @@ class HardwareInterface:
                     else:
                         flow, pressure = y, float("nan")
                     data_queue.put((test_id, float(x), float(y), float(flow), float(pressure)))
-                    time.sleep(_SIM_CSV_STEP_DELAY)
+                    time.sleep(SIM_CSV_STEP_DELAY)
                 print(f"[Hardware] Sweep for {mode} complete.")
                 return
 
             print(f"[Hardware] Starting sweep for {mode}...")
 
-            # Generate target profile based on test mode
-            if mode in ("3way-C1", "3way-C2", "4wayLap"):
-                targets = self._build_profile(
-                    STROKE, 1.0, -1.0, -STROKE, 2.0, 0.5, "decreasing", _LAP_PROFILE_DT
-                )
-            else:
-                # Standard linear sweep for other tests
-                targets = np.linspace(STROKE, -STROKE, _SWEEP_STEPS + 1)
+            _times, targets = self.sweep_profile(mode)
 
             for target_x in targets:
                 if abort_event.is_set():
@@ -356,7 +374,7 @@ class HardwareInterface:
 
                 # --- REPLACE BELOW: command motion controller to target position ---
                 # motion_controller.move_to(target_x)
-                # time.sleep(_SWEEP_STEP_DELAY)   # wait for settle
+                # time.sleep(SWEEP_STEP_DELAY)   # wait for settle
 
                 x, flow, pressure = self.read_all_channels()
                 if mode in ("PG", "NoLoad"):

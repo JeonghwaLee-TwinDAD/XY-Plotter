@@ -43,7 +43,7 @@ from matplotlib.ticker import FixedLocator
 from matplotlib.transforms import Bbox
 from matplotlib.widgets import Button
 
-from config import FLOW_LIMIT, STROKE, SUPPLY_PRESSURE
+from config import AUTOSCALE, FLOW_LIMIT, LAP_FIT_BAND, STROKE, SUPPLY_PRESSURE
 
 # ===========================================================================
 # 1. Theme palette
@@ -415,6 +415,9 @@ _READING_CARD_W_PX = 145   # Pressure / Flow cards (row still clears the test se
 _ZERO_W_PX    = 50     # Zero button next to the Spool Pos. card
 _CARD_H_PX    = 34
 _CARD_GAP_PX  = 10     # horizontal gap between cards
+_SETTINGS_W_PX     = 40    # settings (gear) button, right of Start; row height (_CARD_H_PX)
+_SETTINGS_RIGHT_PX = 10    # its gap from the window's right edge
+_SETTINGS_GAP_PX   = 8     # least gap from the Start button (narrow windows)
 
 # A full canvas redraw costs ~100 ms here (mostly text rendering).  After
 # each redraw, wait at least this multiple of its cost before the next, so
@@ -521,6 +524,7 @@ class FlowGrindPlotter:
         self._build_header()
         self._build_indicators()
         self._build_run_button()
+        self._build_settings_button()    # after Start: it is placed beside it
         self._start_background_thread()
         self._start_animation()
 
@@ -555,6 +559,8 @@ class FlowGrindPlotter:
         # series_labels[series_id] names the test a series belongs to; it
         # tags readings on the Pressure/Flow cards (e.g. "PG", "Leak").
         self.series_labels: Dict[SeriesKey, str] = {}
+        # on_settings() runs when the settings (gear) button is clicked.
+        self.on_settings: Optional[Callable[[], None]] = None
 
         # Thread-safe queues
         self.data_queue:  queue.Queue[DataPoint] = queue.Queue()
@@ -607,9 +613,10 @@ class FlowGrindPlotter:
         """Pressure axis (left), flow axis (right), quadrant labels,
         reference lines, and the live-point markers.
 
-        Every axis autoscales to what is drawn (see _autoscale).  The config
-        ranges (±STROKE, ±SUPPLY_PRESSURE, ±FLOW_LIMIT) are only the view of
-        the empty plot until the first samples arrive."""
+        With config.AUTOSCALE, every axis autoscales to what is drawn (see
+        _autoscale) and the config ranges (±STROKE, ±SUPPLY_PRESSURE,
+        ±FLOW_LIMIT) are only the view of the empty plot until the first
+        samples arrive.  Without it, the config ranges are fixed."""
         ax = self.ax
         ax.set_xlabel("Spool Position (in)")
         ax.set_ylabel("Pressure (psi)")
@@ -619,12 +626,12 @@ class FlowGrindPlotter:
         self.flow_ax.grid(False)
         self._show_default_view()
 
-        # Lap fit-band guides at ±10 % and ±30 % of FLOW_LIMIT, drawn as minor
-        # gridlines rather than lines: an axhline counts toward the data
-        # limits and would hold the autoscaled flow axis open to ±3 gpm.
+        # Lap fit-band guides at ±LAP_FIT_BAND fractions of FLOW_LIMIT, drawn
+        # as minor gridlines rather than lines: an axhline counts toward the
+        # data limits and would hold the autoscaled flow axis open.
         # A guide outside the view is simply not drawn.
         self.flow_ax.yaxis.set_minor_locator(
-            FixedLocator([sign * FLOW_LIMIT * frac for frac in (0.1, 0.3) for sign in (1, -1)]))
+            FixedLocator([sign * FLOW_LIMIT * frac for frac in LAP_FIT_BAND for sign in (1, -1)]))
         self.flow_ax.yaxis.remove_overlapping_locs = False   # keep a guide that lands on a major tick
         self.flow_ax.tick_params(axis="y", which="minor", length=0)
         self.flow_ax.grid(True, axis="y", which="minor", color=GRID, linestyle="--", linewidth=1)
@@ -676,7 +683,8 @@ class FlowGrindPlotter:
 
     def _build_indicators(self) -> None:
         """Live readouts in the row above the graph, on every backend:
-        [Spool Pos.] [Zero] [Pressure psi] [Flow gpm].
+        [Spool Pos.] [Zero] [Pressure psi] [Flow gpm].  (The settings
+        button sits right of Start: see _build_settings_button.)
 
         Cards are anchored a fixed gap above the graph's top edge (not the
         figure's), so they never drift into the plot on short windows.
@@ -709,6 +717,36 @@ class FlowGrindPlotter:
                     x_offset_px=x_offset, gap_px=_ROW_GAP_PX,
                 )
                 x_offset += _ZERO_W_PX + _CARD_GAP_PX
+
+    def _build_settings_button(self) -> None:
+        """Settings (gear) button right of the Start button, near the
+        window's right edge, in line with the indicator row; calls
+        on_settings.  Built after the Start button, so on a resize it is
+        placed after it (pins are applied in order)."""
+        ax_settings = self.fig.add_axes([0.01, 0.9, 0.04, 0.06])
+        self.btn_settings = Button(ax_settings, "\u2699")
+        self.btn_settings.on_clicked(self._open_settings)
+        style_button(self.btn_settings, fill=PANEL_2, text_color=INK, bold=False, fontsize=20)
+        self.btn_settings.label.set_fontfamily("DejaVu Sans")   # has the gear; Tahoma does not
+
+        def rule(w_px, h_px):
+            # Near the window's right edge (never closer to Start than
+            # _SETTINGS_GAP_PX), with the row's height and bottom, so its top
+            # and bottom line up with Start and the indicator cards.
+            x0 = max(1.0 - (_SETTINGS_RIGHT_PX + _SETTINGS_W_PX) / w_px,
+                     self.btn_run.ax.get_position().x1 + _SETTINGS_GAP_PX / w_px)
+            y0 = self.ax.get_position().y1 + _ROW_GAP_PX / h_px
+            return [x0, y0, _SETTINGS_W_PX / w_px, _CARD_H_PX / h_px]
+
+        _pin(self.fig, ax_settings, rule)
+
+    def _open_settings(self, _event) -> None:
+        """Settings button: hand off to the host (on_settings)."""
+        if callable(self.on_settings):
+            try:
+                self.on_settings()
+            except Exception as exc:
+                print(f"[Plotter] on_settings failed: {exc}")
 
     def _build_run_button(self) -> None:
         """Start/Stop button, pinned to the figure's top-right corner."""
@@ -1075,12 +1113,13 @@ class FlowGrindPlotter:
             line.set_data(entry["X"], entry["Y"])
 
     def _show_default_view(self) -> None:
-        """The empty plot's view (±STROKE, ±SUPPLY_PRESSURE, ±FLOW_LIMIT),
-        with autoscaling left on so the first samples replace it.  An axis
-        that gets no data in a run keeps this view."""
-        self.ax.set_xlim(-STROKE, STROKE, auto=True)
-        self.ax.set_ylim(-SUPPLY_PRESSURE, SUPPLY_PRESSURE, auto=True)
-        self.flow_ax.set_ylim(-FLOW_LIMIT, FLOW_LIMIT, auto=True)
+        """The config view (±STROKE, ±SUPPLY_PRESSURE, ±FLOW_LIMIT).  With
+        AUTOSCALE, autoscaling is left on so the first samples replace it,
+        and an axis that gets no data in a run keeps this view.  Without it,
+        autoscaling is off and this view stays for the whole run."""
+        self.ax.set_xlim(-STROKE, STROKE, auto=AUTOSCALE)
+        self.ax.set_ylim(-SUPPLY_PRESSURE, SUPPLY_PRESSURE, auto=AUTOSCALE)
+        self.flow_ax.set_ylim(-FLOW_LIMIT, FLOW_LIMIT, auto=AUTOSCALE)
         for axes in (self.ax, self.flow_ax):
             # Forget cleared curves, or a pending autoscale brings their range back.
             axes.relim()
@@ -1090,7 +1129,10 @@ class FlowGrindPlotter:
         curves on both axes (they share it), each y axis to its own curves.
         An axis with nothing on it keeps its range.  Autoscaling is switched
         back on first, so a toolbar pan or zoom lasts until the plot next
-        changes (new samples, overlays or a display shift)."""
+        changes (new samples, overlays or a display shift).  Does nothing
+        when AUTOSCALE is off: the axes keep the config view."""
+        if not AUTOSCALE:
+            return
         both = (self.ax, self.flow_ax)
         for axes in both:
             axes.relim()             # set_data does not update the data limits
