@@ -12,26 +12,26 @@ Gain, or Leakage.
 
 import matplotlib.pyplot as plt
 
-from . import config
-from .program import FlowGrindProgram
+from .config import CONFIG_PATH
+from .flowgrind import FlowGrind
 
 
 def main() -> None:
-    print(f"[Config] {config.CONFIG_PATH}")
-    program = FlowGrindProgram()
+    print(f"[Config] {CONFIG_PATH}")
+    flow_grind = FlowGrind()
 
     try:
-        program.startup()
-        program.preUUT()
+        flow_grind.startup()
+        flow_grind.preUUT()
 
         # Tests will be triggered when the operator clicks Start.
         plt.show()
     finally:
-        # program.postUUT() normally runs when the operator closes the window
+        # flow_grind.postUUT() normally runs when the operator closes the window
         # and closes the DAQ task.  This also closes it on any other exit —
         # e.g. Ctrl+C at the serial-number prompt or an error — so NI-DAQmx
         # resources are never left reserved.
-        program.release(quiet=True)
+        flow_grind.release(quiet=True)
 
 
 if __name__ == "__main__":

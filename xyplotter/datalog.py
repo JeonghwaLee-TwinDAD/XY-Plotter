@@ -56,7 +56,7 @@ class DataLogger:
         Collate the logged series, pad to equal length, write CSV.
 
         Args:
-            series_data:   {series_id: {"X": [...], "Y": [...]}}, e.g. XYPlotter.series_data.
+            series_data:   {series_id: {"X": [...], "Y": [...]}}, e.g. PlotWindow.series_data.
             part_number:   e.g. ``"28010712-105"``.
             serial_number: the run's serial number; used in the file name.
             file_name:     file name to write (the run_id its results were logged
@@ -117,7 +117,7 @@ def load_raw_log(path: str) -> Dict[str, np.ndarray]:
     """
     The curves in one raw log: {mode: (N, 2) array of (x, y)}.
 
-    Rows where x or y is missing are dropped (as XYPlotter.get_series_xy
+    Rows where x or y is missing are dropped (as PlotWindow.get_series_xy
     does), and modes with no data left are omitted, so logs written before a
     test was added to the log's columns still load.  Values are parsed round-trip
     exact, so analysis on them matches the app's.

@@ -11,14 +11,7 @@ from typing import Dict, List, Tuple
 
 from xyplotter.datalog import RunInfo, make_rows
 
-from .config import (
-    LAB_DISPLACEMENT_MAX,
-    LAB_DISPLACEMENT_MIN,
-    LEAKAGE_MAX,
-    NO_LOAD_DRIFT_MAX,
-    NO_LOAD_DRIFT_MIN,
-    PRESSURE_GAIN_MIN,
-)
+from .config import config
 
 # Test names in results.csv, in display order.  The dashboard groups by these,
 # so keep them stable.
@@ -32,28 +25,29 @@ def result_rows(mode: str, result, run: RunInfo, timestamp: str) -> List[Dict[st
     """
     results.csv rows for one test's analysis result (an analysis.py result
     object): one row per measured value, with the limits from config.yaml
-    and the PASS/FAIL the app decided.  *mode* is the TEST_SEQUENCE mode.
+    and the PASS/FAIL the app decided.  *mode* is the tests.test_sequence mode.
     """
+    limits = config.limits
     # (test, value, unit, lower limit, upper limit, passed)
     if mode in _LAP_TESTS:
         # No limit yet.  A lap that could not be measured is logged without a
         # value, as the results box shows "not measured".
         values = [(_LAP_TESTS[mode], result.lap_inch if result.measured else None, "in", None, None, None)]
     elif mode == "4wayLap":
-        values = [("4-Way", result.distance, "in", LAB_DISPLACEMENT_MIN, LAB_DISPLACEMENT_MAX, result.passed)]
+        values = [("4-Way", result.distance, "in", limits.lab_displacement_min, limits.lab_displacement_max, result.passed)]
     elif mode == "NoLoad":
         values = [
-            ("No Load Max", result.max_pressure, "psi", None, NO_LOAD_DRIFT_MAX, result.max_passed),
-            ("No Load Min", result.min_pressure, "psi", NO_LOAD_DRIFT_MIN, None, result.min_passed),
+            ("No Load Max", result.max_pressure, "psi", None, limits.no_load_drift_max, result.max_passed),
+            ("No Load Min", result.min_pressure, "psi", limits.no_load_drift_min, None, result.min_passed),
         ]
     elif mode == "PG":
         # The results box shows |slope_psi_per_thou|.  The app passes when
-        # |slope| >= PRESSURE_GAIN_MIN, comparing the slope *before* it is
+        # |slope| >= limits.pressure_gain_min, comparing the slope *before* it is
         # divided by 1000 — so in the unit of this value the limit is
-        # PRESSURE_GAIN_MIN / 1000.
-        values = [("PG", abs(result.slope_psi_per_thou), "psi/thou", PRESSURE_GAIN_MIN / 1000, None, result.passed)]
+        # limits.pressure_gain_min / 1000.
+        values = [("PG", abs(result.slope_psi_per_thou), "psi/thou", limits.pressure_gain_min / 1000, None, result.passed)]
     elif mode == "Leak":
-        values = [("Leak", result.max_leak, "gpm", None, LEAKAGE_MAX, result.passed)]
+        values = [("Leak", result.max_leak, "gpm", None, limits.leakage_max, result.passed)]
     else:
         raise ValueError(f"no results.csv rows defined for test mode {mode!r}")
     return make_rows(run, timestamp, values)

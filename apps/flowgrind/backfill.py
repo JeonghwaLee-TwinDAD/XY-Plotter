@@ -5,7 +5,7 @@ Add results.csv rows for raw logs written before the app logged results.
 
 For each raw log ({P/N}_{S/N}_{YYYYMMDD_HHMMSS}.csv) that has no rows in
 results.csv, the results are recomputed from the log's raw columns with the
-same analysis.py functions the app uses (SUPPLY_PRESSURE from config.yaml) and
+same analysis.py functions the app uses (hardware.supply_pressure from config.yaml) and
 appended with source = "recomputed".  Every file that is skipped is listed
 with the reason.
 
@@ -40,25 +40,18 @@ from xyplotter.datalog import (
 )
 
 from . import analysis as an
-from .config import (
-    DATALOG_ID_NAMES,
-    DATALOG_PATH,
-    RESULTS_FILE_NAME,
-    SUPPLY_PRESSURE,
-    TEST_SEQUENCE,
-    TEST_STAND_NUMBER,
-)
+from .config import config
 from .results import result_rows
 
 _HERE = Path(__file__).resolve().parent
-_MODE_LABEL = {cfg.mode: cfg.label for cfg in TEST_SEQUENCE.values()}
+_MODE_LABEL = {cfg.mode: cfg.label for cfg in config.tests.test_sequence.values()}
 # Recompute in the order the raw log stores the tests.
-_MODE_ORDER = list(DATALOG_ID_NAMES.values())
+_MODE_ORDER = list(config.datalog_id_names.values())
 
 
 def recompute(mode: str, data_xy: np.ndarray):
     """The analysis result the app computes for *mode* on *data_xy* (as in
-    FlowGrindProgram's _handle_* methods), or None where the app logs nothing."""
+    FlowGrind's _handle_* methods), or None where the app logs nothing."""
     if mode in ("3way-C1", "3way-C2"):
         return an.analyse_lap_at_step(data_xy)
     if mode == "4wayLap":
@@ -67,9 +60,9 @@ def recompute(mode: str, data_xy: np.ndarray):
             return None
         return an.summarise_4way({"2_up": lap.up.x_intercept_inch, "2_down": lap.down.x_intercept_inch})
     if mode == "NoLoad":
-        return an.analyse_no_load(data_xy, SUPPLY_PRESSURE)
+        return an.analyse_no_load(data_xy, config.hardware.supply_pressure)
     if mode == "PG":
-        return an.analyse_pressure_gain(data_xy, SUPPLY_PRESSURE)
+        return an.analyse_pressure_gain(data_xy, config.hardware.supply_pressure)
     if mode == "Leak":
         return an.analyse_leakage(data_xy)
     return None
@@ -78,7 +71,7 @@ def recompute(mode: str, data_xy: np.ndarray):
 def load_sim_replays() -> Dict[str, np.ndarray]:
     """{mode: (x, y) samples} the app replays from the sim files for each test."""
     replays: Dict[str, np.ndarray] = {}
-    for cfg in TEST_SEQUENCE.values():
+    for cfg in config.tests.test_sequence.values():
         path = _HERE / cfg.sim_file
         if not path.is_file():
             continue
@@ -105,7 +98,7 @@ def _fingerprint(data_xy: np.ndarray) -> str:
 
 
 def backfill(log_dir: str, test_stand: str, dry_run: bool = False) -> int:
-    results_path = os.path.normpath(os.path.join(log_dir, RESULTS_FILE_NAME))
+    results_path = os.path.normpath(os.path.join(log_dir, config.logging.results_file_name))
     logged = {row.get("run_id", "") for row in load_results(results_path)}
     replays = load_sim_replays()
 
@@ -113,7 +106,7 @@ def backfill(log_dir: str, test_stand: str, dry_run: bool = False) -> int:
     candidates = []                     # (name, part, serial, when, curves)
     for name in sorted(os.listdir(log_dir), key=str.lower):
         path = os.path.join(log_dir, name)
-        if not name.lower().endswith(".csv") or name == RESULTS_FILE_NAME or not os.path.isfile(path):
+        if not name.lower().endswith(".csv") or name == config.logging.results_file_name or not os.path.isfile(path):
             continue
         size = os.path.getsize(path)
         parsed = parse_log_name(name)
@@ -202,8 +195,8 @@ def backfill(log_dir: str, test_stand: str, dry_run: bool = False) -> int:
 
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[1], formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--log-dir", default=DATALOG_PATH, help="folder with the raw logs and results.csv (default: %(default)s)")
-    ap.add_argument("--test-stand", default=TEST_STAND_NUMBER,
+    ap.add_argument("--log-dir", default=config.logging.datalog_path, help="folder with the raw logs and results.csv (default: %(default)s)")
+    ap.add_argument("--test-stand", default=config.part.test_stand_number,
                     help="test stand to record; raw logs don't store it (default: %(default)s from config.yaml)")
     ap.add_argument("--dry-run", action="store_true", help="list what would be added without writing results.csv")
     args = ap.parse_args(argv)

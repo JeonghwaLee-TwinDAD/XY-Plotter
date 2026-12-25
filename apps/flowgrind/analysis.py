@@ -17,23 +17,7 @@ import numpy as np
 from matplotlib.path import Path
 from scipy.interpolate import interp1d
 
-from .config import (
-    FLOW_LIMIT,
-    LAB_DISPLACEMENT_MAX,
-    LAB_DISPLACEMENT_MIN,
-    LAP_CONDITION,
-    LAP_FIT_BAND,
-    LAP_STEP_MIN_POINTS,
-    LAP_STEP_WINDOW,
-    LEAKAGE_MAX,
-    NO_LOAD_DRIFT_MAX,
-    NO_LOAD_DRIFT_MIN,
-    PRESSURE_GAIN_MIN,
-    PRESSURE_GAIN_X_SCALE,
-    SCALE_FACTOR,
-    STROKE,
-    SUPPLY_PRESSURE,
-)
+from .config import config
 
 
 # ---------------------------------------------------------------------------
@@ -68,18 +52,18 @@ class LapResult(AnalysisResult):
 
 
 def _lap_roi_polygon(sign: float, level: float = 0.0) -> Path:
-    """Return the flow-axis ROI polygon for the LAP_FIT_BAND fraction of
-    FLOW_LIMIT above (sign=+1) or below (sign=-1) the flow *level*."""
-    near, far = LAP_FIT_BAND
-    lo = level + sign * FLOW_LIMIT * near
-    hi = level + sign * FLOW_LIMIT * far
+    """Return the flow-axis ROI polygon for the lap.lap_fit_band fraction of
+    hardware.flow_limit above (sign=+1) or below (sign=-1) the flow *level*."""
+    near, far = config.lap.lap_fit_band
+    lo = level + sign * config.hardware.flow_limit * near
+    hi = level + sign * config.hardware.flow_limit * far
     if sign < 0:
         lo, hi = hi, lo       # ensure lo < hi regardless of sign
     verts = np.array([
-        [-STROKE, lo],
-        [ STROKE, lo],
-        [ STROKE, hi],
-        [-STROKE, hi],
+        [-config.hardware.stroke, lo],
+        [ config.hardware.stroke, lo],
+        [ config.hardware.stroke, hi],
+        [-config.hardware.stroke, hi],
     ])
     return Path(verts)
 
@@ -92,7 +76,7 @@ def _fit_regression(pts: np.ndarray, level: float = 0.0) -> Optional[LapRegressi
     if m == 0:
         return None
     x_int_raw  = (level - b) / m
-    x_int_inch = x_int_raw * SCALE_FACTOR["X"]
+    x_int_inch = x_int_raw * config.hardware.scale_factor["X"]
     return LapRegression(
         masked_xy=pts,
         slope=m,
@@ -123,8 +107,8 @@ def analyse_lap(data_xy: np.ndarray) -> LapResult:
 
 def lap_step_flow(
     data_xy: np.ndarray,
-    window: float = LAP_STEP_WINDOW,
-    min_points: int = LAP_STEP_MIN_POINTS,
+    window: float = config.lap.lap_step_window,
+    min_points: int = config.lap.lap_step_min_points,
 ) -> Optional[float]:
     """
     Flow of a lap sweep's flat (lapped) step.
@@ -163,7 +147,7 @@ class StepLapResult(AnalysisResult):
 
     @property
     def lap_inch(self) -> float:
-        return self.lap_raw * SCALE_FACTOR["X"]
+        return self.lap_raw * config.hardware.scale_factor["X"]
 
     @property
     def lap_text(self) -> str:
@@ -173,14 +157,14 @@ class StepLapResult(AnalysisResult):
 
 def analyse_lap_at_step(
     data_xy: np.ndarray,
-    window: float = LAP_STEP_WINDOW,
-    min_points: int = LAP_STEP_MIN_POINTS,
+    window: float = config.lap.lap_step_window,
+    min_points: int = config.lap.lap_step_min_points,
 ) -> StepLapResult:
     """
     Lap of one 3-way control port, read along the flat step (chart method).
 
     The step flow is the median flow within ``|x| <= window``.  Each tangent
-    is a linear fit to the points in LAP_FIT_BAND above / below the step,
+    is a linear fit to the points in lap.lap_fit_band above / below the step,
     and its edge is where it meets the step line.
     """
     step = lap_step_flow(data_xy, window, min_points)
@@ -218,8 +202,8 @@ def summarise_3way(results: Dict[str, Optional[StepLapResult]]) -> str:
     """Results-box text for all 3-way ports, in order: {port name: result,
     or None if that port's sweep has not run}."""
     lines = [
-        f"Lap Condition: {LAP_CONDITION:g} Overlap",
-        f"X Scale: {SCALE_FACTOR['X']:g} in/rev, Y Scale: {SCALE_FACTOR['Y']:g} gpm/Hz",
+        f"Lap Condition: {config.limits.lap_condition:g} Overlap",
+        f"X Scale: {config.hardware.scale_factor['X']:g} in/rev, Y Scale: {config.hardware.scale_factor['Y']:g} gpm/Hz",
     ]
     for port, r in results.items():
         lines.append(describe_step_lap(port, r) if r is not None else f"{port} Lap: not run")
@@ -238,12 +222,12 @@ class FourWaySummary(AnalysisResult):
 
 def summarise_4way(intercepts: Dict[str, float]) -> FourWaySummary:
     dist = abs(intercepts["2_up"] - intercepts["2_down"])
-    passed = LAB_DISPLACEMENT_MIN <= dist <= LAB_DISPLACEMENT_MAX
+    passed = config.limits.lab_displacement_min <= dist <= config.limits.lab_displacement_max
     mid_x_raw = (
         (intercepts["2_up"] + intercepts["2_down"]) / 2
-    ) / SCALE_FACTOR["X"]
+    ) / config.hardware.scale_factor["X"]
 
-    text = f"Lap Distance: {LAP_CONDITION} O/L @ {dist:.3g} in, {'PASS' if passed else 'FAIL'}"
+    text = f"Lap Distance: {config.limits.lap_condition} O/L @ {dist:.3g} in, {'PASS' if passed else 'FAIL'}"
     return FourWaySummary(
         summary_text=text, passed=passed,
         distance=dist, mid_x_raw=mid_x_raw,
@@ -264,11 +248,11 @@ class NoLoadResult(AnalysisResult):
     min_passed: bool = False
 
 
-def analyse_no_load(data_xy: np.ndarray, supply_pressure: float = SUPPLY_PRESSURE) -> NoLoadResult:
+def analyse_no_load(data_xy: np.ndarray, supply_pressure: float = config.hardware.supply_pressure) -> NoLoadResult:
     """
     Compute maximum and minimum no-load drift pressures over the stroke range.
     """
-    valid = (data_xy[:, 0] >= -STROKE) & (data_xy[:, 0] <= STROKE)
+    valid = (data_xy[:, 0] >= -config.hardware.stroke) & (data_xy[:, 0] <= config.hardware.stroke)
     pts   = data_xy[valid] if valid.any() else data_xy
 
     if len(pts) == 0:
@@ -285,8 +269,8 @@ def analyse_no_load(data_xy: np.ndarray, supply_pressure: float = SUPPLY_PRESSUR
 
     max_psi    = supply_pressure * 0.5 + max_y
     min_psi    = supply_pressure * 0.5 + min_y
-    max_passed = max_psi <= NO_LOAD_DRIFT_MAX
-    min_passed = min_psi >= NO_LOAD_DRIFT_MIN
+    max_passed = max_psi <= config.limits.no_load_drift_max
+    min_passed = min_psi >= config.limits.no_load_drift_min
 
     text = (
         f"Max. No Load: {int(max_psi)} psi, {'PASS' if max_passed else 'FAIL'}\n"
@@ -317,7 +301,7 @@ class PressureGainResult(AnalysisResult):
 
 def analyse_pressure_gain(
     data_xy: np.ndarray,
-    supply_pressure: float = SUPPLY_PRESSURE,
+    supply_pressure: float = config.hardware.supply_pressure,
 ) -> PressureGainResult:
     """
     Compute pressure gain slope between ±40 % of supply pressure.
@@ -338,7 +322,7 @@ def analyse_pressure_gain(
     if len(y_s) < 2:
         return PressureGainResult(summary_text="PG Slope: FAIL (Not enough unique data)", passed=False)
 
-    x_s_scaled  = x_s * PRESSURE_GAIN_X_SCALE
+    x_s_scaled  = x_s * config.limits.pressure_gain_x_scale
 
     interp_raw    = interp1d(y_s, x_s,        kind="linear", fill_value="extrapolate")
     interp_scaled = interp1d(y_s, x_s_scaled, kind="linear", fill_value="extrapolate")
@@ -350,7 +334,7 @@ def analyse_pressure_gain(
 
     dx = x_sc_hi - x_sc_lo
     slope = (y_hi - y_lo) / dx if dx != 0 else 0.0
-    passed = abs(slope) >= PRESSURE_GAIN_MIN
+    passed = abs(slope) >= config.limits.pressure_gain_min
 
     text = (
         f"PG Slope: {abs(slope / 1000):.2g} psi/thou, "
@@ -380,7 +364,7 @@ class LeakageResult(AnalysisResult):
 
 def _leak_points(data_xy: np.ndarray) -> np.ndarray:
     """Samples within the spool stroke, or all samples if none are."""
-    in_stroke = (data_xy[:, 0] >= -STROKE) & (data_xy[:, 0] <= STROKE)
+    in_stroke = (data_xy[:, 0] >= -config.hardware.stroke) & (data_xy[:, 0] <= config.hardware.stroke)
     return data_xy[in_stroke] if in_stroke.any() else data_xy
 
 
@@ -405,7 +389,7 @@ def analyse_leakage(data_xy: np.ndarray) -> LeakageResult:
     x_peak = float(x[np.argmax(y)])
 
     leak   = abs(max_y - min_y)
-    passed = leak <= LEAKAGE_MAX
+    passed = leak <= config.limits.leakage_max
     text   = f"Max Leakage: {leak:.2g} gpm, {'PASS' if passed else 'FAIL'}"
 
     return LeakageResult(

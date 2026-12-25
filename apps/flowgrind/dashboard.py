@@ -31,7 +31,7 @@ import numpy as np
 
 from xyplotter.datalog import TIMESTAMP_FORMAT, load_raw_log, load_results, parse_log_name
 
-from .config import DATALOG_PATH, PRESSURE_GAIN_MIN, RESULTS_FILE_NAME, SCALE_FACTOR
+from .config import config
 from .results import RESULT_TESTS
 
 TEMPLATE = Path(__file__).resolve().parent / "dashboard_template.html"
@@ -47,19 +47,19 @@ CURVE_MODES = (
     ("Leak",    "Leak", "flow, gpm"),
 )
 # Per test in results.csv: the curve it comes from, whether it is a lap value
-# (scaled by SCALE_FACTOR["X"]), whether config.yaml gives it a limit, and a
+# (scaled by hardware.scale_factor["X"]), whether config.yaml gives it a limit, and a
 # note shown on its card.
 TEST_INFO = {
     "3-Way C1":    {"mode": "3way-C1", "lap": True},
     "3-Way C2":    {"mode": "3way-C2", "lap": True},
     "4-Way":       {"mode": "4wayLap", "lap": True, "limited": True,
-                    "note": "config.py comments these limits “warning only”, but the app uses them for PASS/FAIL."},
+                    "note": "config.yaml comments these limits “warning only”, but the app uses them for PASS/FAIL."},
     "No Load Max": {"mode": "NoLoad", "limited": True},
     "No Load Min": {"mode": "NoLoad", "limited": True},
     "PG":          {"mode": "PG", "limited": True,
-                    "note": f"|slope|, as the results box shows it. The app compares PRESSURE_GAIN_MIN "
-                            f"({PRESSURE_GAIN_MIN:g}) with the slope before dividing it by 1000, so the "
-                            f"limit on this value is {PRESSURE_GAIN_MIN / 1000:g}."},
+                    "note": f"|slope|, as the results box shows it. The app compares limits.pressure_gain_min "
+                            f"({config.limits.pressure_gain_min:g}) with the slope before dividing it by 1000, so the "
+                            f"limit on this value is {config.limits.pressure_gain_min / 1000:g}."},
     "Leak":        {"mode": "Leak", "limited": True},
 }
 
@@ -97,7 +97,7 @@ def _thin(xy: np.ndarray) -> List[List[float]]:
 
 def collect(log_dir: str) -> Dict:
     """Everything the page shows, as JSON-ready data; prints what it skipped."""
-    results_path = os.path.normpath(os.path.join(log_dir, RESULTS_FILE_NAME))
+    results_path = os.path.normpath(os.path.join(log_dir, config.logging.results_file_name))
     rows = load_results(results_path)
 
     tests = list(RESULT_TESTS) + sorted({r.get("test", "") for r in rows} - set(RESULT_TESTS) - {""})
@@ -165,7 +165,7 @@ def collect(log_dir: str) -> Dict:
     return {
         "generated": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "source": {"resultsFile": results_path, "rows": len(rows)},
-        "scaleX": SCALE_FACTOR["X"],
+        "scaleX": config.hardware.scale_factor["X"],
         "tests": [
             {"name": name, "unit": units.get(name, ""), "mode": TEST_INFO.get(name, {}).get("mode", ""),
              "lap": TEST_INFO.get(name, {}).get("lap", False), "note": TEST_INFO.get(name, {}).get("note"),
@@ -189,7 +189,7 @@ def render(data: Dict) -> str:
 
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[1], formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--log-dir", default=DATALOG_PATH, help="folder with results.csv and the raw logs (default: %(default)s)")
+    ap.add_argument("--log-dir", default=config.logging.datalog_path, help="folder with results.csv and the raw logs (default: %(default)s)")
     ap.add_argument("--out", help="HTML file to write (default: dashboard.html in the log folder)")
     args = ap.parse_args(argv)
     if not os.path.isdir(args.log_dir):

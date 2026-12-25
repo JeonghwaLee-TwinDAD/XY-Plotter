@@ -3,9 +3,9 @@
 # apps/flowgrind/config.py has no values of its own: it loads every setting
 # below at startup (with xyplotter.config).  Every key is required; a missing
 # key, an unknown key or a value of the wrong type stops the app with a list
-# of the problems (a typo must never silently change a limit).  Each key is
-# the lower-case name of the constant the code uses
-# (limits.leakage_max → config.LEAKAGE_MAX).  The daq: section is read by the
+# of the problems (a typo must never silently change a limit).  The code
+# uses the same section and key names
+# (limits.leakage_max → config.limits.leakage_max).  The daq: section is read by the
 # framework's DAQ reader; the rest is Flow Grind's.
 #
 # Where it is read from, first found wins:

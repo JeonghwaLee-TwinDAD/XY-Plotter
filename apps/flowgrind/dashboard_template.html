@@ -514,7 +514,7 @@ function renderCards(sel) {
         el("h3", {}, test.name, el("span", { class: "unit", text: test.unit })),
         el("div", { class: "stats" }, stats)),
       el("div", { class: "card-sub" }, el("span", { text: limitText }), legend),
-      test.lap ? el("p", { class: "note lap", text: `Scaled by SCALE_FACTOR["X"] = ${DATA.scaleX}, not yet checked on the rig.` }) : null,
+      test.lap ? el("p", { class: "note lap", text: `Scaled by hardware.scale_factor.X = ${DATA.scaleX}, not yet checked on the rig.` }) : null,
       test.note ? el("p", { class: "note", text: test.note }) : null,
       chart);
     requestAnimationFrame(() => drawTrend(chart, test, pts, xDom));
@@ -748,7 +748,7 @@ document.getElementById("meta").textContent =
   `${RUNS.length} runs, ${DATA.source.rows} results from ${DATA.source.resultsFile} · built ${DATA.generated}` +
   (sims ? ` · ${sims} simulated` : "");
 document.getElementById("lap-note").textContent =
-  `Lap values depend on SCALE_FACTOR["X"] = ${DATA.scaleX} in per count, which hasn't been checked on the rig. ` +
+  `Lap values depend on hardware.scale_factor.X = ${DATA.scaleX} in per count, which hasn't been checked on the rig. ` +
   `Current lap values look about 10× too large, so treat the 3-Way C1/C2 laps, the 4-Way value and the 4-Way PASS/FAIL as unconfirmed until it is.`;
 
 readHash();

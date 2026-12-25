@@ -15,22 +15,24 @@ to CSV.
 Layout
 ------
 xyplotter/ — the framework; it knows nothing about a particular test:
-- plotter.py — XYPlotter, the live plot window: X against two Y axes, indicator
-  cards, Start/Zero/settings buttons, hardware status lamp, display shifts and
-  automatic label placement. PlotSpec/AxisSpec say what the axes are.
-- program.py — TestProgram, the test orchestrator an application subclasses:
-  selector groups, the startup → preUUT → execute → postUUT lifecycle,
-  acquisition, results box and logging. Also the Hardware protocol.
+- plotter.py — XYPlotter, the parent class of every application: selector
+  groups, the startup → preUUT → execute → postUUT lifecycle, acquisition,
+  results box and logging. Also the Hardware protocol.
+- window.py — PlotWindow, the live plot window an XYPlotter owns: X against two
+  Y axes, indicator cards, Start/Zero/dock pane buttons, hardware status lamp,
+  display shifts and automatic label placement. PlotSpec/AxisSpec say what the
+  axes are.
 - daq.py — AnalogInput (NI-DAQmx continuous task) and sim-file helpers.
 - datalog.py — DataLogger: writes each run's raw curves to a timestamped CSV;
   ResultsLog: appends each test's values, limits and PASS/FAIL to results.csv.
-- config.py — strict YAML config loader, checked against an app's schema.
-- settings_ui.py — settings menu, config.yaml editor and docked chart windows.
+- config.py — strict YAML config loader, checked against an app's config classes.
+- dock_pane.py — the foldable pane at the main window's right, one tab per page.
+- chart_page.py, config_page.py — its pages: a chart, and a config.yaml editor.
 
 apps/flowgrind/ — the Flow Grind application:
-- app.py — entry point: sets the serial number, starts the test program,
+- app.py — entry point: sets the serial number, starts FlowGrind,
   releases the hardware on exit.
-- program.py — FlowGrindProgram: the plot's axes, selector groups, and each
+- flowgrind.py — FlowGrind, a child class of XYPlotter: the plot's axes, selector groups, and each
   test's analysis calls and annotations.
 - analysis.py — analysis for each test (lap chart method, no-load drift,
   pressure gain, leakage).
@@ -38,7 +40,8 @@ apps/flowgrind/ — the Flow Grind application:
   simulated sweeps.
 - results.py — what each test writes to results.csv.
 - profile.py — the Test Profile chart (spool position vs. time).
-- config.yaml / config.py — every setting, and the schema it is checked against.
+- config.yaml / config.py — every setting, and the classes (one per YAML
+  section, same names) it is checked against.
 - backfill.py — adds results.csv rows for raw logs written before results were
   logged, recomputed with the same analysis.
 - dashboard.py — builds dashboard.html (from dashboard_template.html): yield,
@@ -82,9 +85,10 @@ With the environment active:
 python main.py                  (or: python -m apps.flowgrind)
 
 The serial number is generated (set auto_serial_number: false in
-apps/flowgrind/config.yaml to type it in). Choose a test in the selector, then
-press Start (F8). The gear button opens the settings menu: Configuration (edit
-config.yaml; changes apply on the next start) and Test Profile.
+apps/flowgrind/config.yaml to type it in). Choose a test in the dropdown, then
+press Start (F8). The arrow button (<< / >>) unfolds and folds the pane at the right: Test
+Profile (the test chosen in the dropdown, or the one running) and Configuration
+(edit config.yaml; changes apply on the next start).
 
 Results and dashboard
 ---------------------

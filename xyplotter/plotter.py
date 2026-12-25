@@ -1,1389 +1,551 @@
 """
 xyplotter/plotter.py
 --------------------
-XYPlotter — a live XY plotting window for test stands, thread-safe and
-built on a matplotlib GUI timer.  One X axis and two Y axes: the left
-(primary) axis and the right one (a twin).  What the axes and readout cards
-show, their ranges and guides come from a PlotSpec the application passes.
+XYPlotter — the parent class of every XY-plotter application.
 
-Threading model (mirrors a LabVIEW QMH + Producer/Consumer):
-  • Producer  — any thread (e.g. an application's sweep thread) pushes
-    (series_id, x, y, left, right) tuples onto ``data_queue``: x and y are
-    the plotted point, left and right the readings for the left- and
-    right-axis readout cards (NaN: not measured).
-  • Consumer  — ``_update_plot`` runs on the GUI thread on every timer
-    tick: it drains ``data_queue``, updates the series and live readouts,
-    polls ``idle_reader`` while no sweep is running, and redraws the canvas
-    only when something changed (see _redraw_if_needed).
-  • Command loop — a daemon thread services ``event_queue`` like a QMH
-    message handler ("START" drops stale samples, "EXIT" ends the loop).
+Responsibilities:
+  • Own the test sequence and the selector (which tests each Start runs).
+  • Drive PlotWindow: acquire each test's sweep from the hardware, then hand
+    the curve to the application's analyse() hook.
+  • Keep the run's results text, log each test's results (ResultsLog) and
+    the run's raw curves (DataLogger).
+  • Follow the LabVIEW/TestStand lifecycle: startup → preUUT → execute (per
+    test) → postUUT → release.
 
-This module knows nothing about test modes, pass/fail criteria, or part
-numbers.  All test-specific logic lives in the application (see
-xyplotter.program.TestProgram).
-
-Module layout:
-  1. Theme palette and global rcParams
-  2. Widget styling (buttons, indicator cards)
-  3. Pixel-pinned layout (widgets keep a fixed pixel size across resizes)
-  4. Toolbar add-ons (status lamp, plot-loop timing)
-  5. PlotSpec / AxisSpec (what the application wants shown)
-  6. XYPlotter
+An application subclasses XYPlotter and implements analyse() (analysis and
+annotations for one finished test), and optionally prepare_display() and
+pane_pages().  XYPlotter uses only PlotWindow's public API.
 """
 
 from __future__ import annotations
 
+import os
 import queue
 import threading
 import time
-from dataclasses import dataclass, field
-from typing import Callable, Dict, List, NamedTuple, Optional, Protocol, Sequence, Tuple
+from dataclasses import dataclass
+from typing import Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
 
-import matplotlib as mpl
 import matplotlib.pyplot as plt
 import numpy as np
-from matplotlib.axes import Axes
-from matplotlib.figure import Figure
-from matplotlib.lines import Line2D
-from matplotlib.text import Text
-from matplotlib.ticker import FixedLocator
-from matplotlib.transforms import Bbox
 from matplotlib.widgets import Button
 
-# ===========================================================================
-# 1. Theme palette
-# ===========================================================================
-PANEL       = "#F1F4F7"   # window / figure background (design-system --c-panel)
-PLOT_BG     = "#FFFFFF"   # graph background (design-system --c-surface)
-INK         = "#0F1620"   # plot border, axis lines, primary text (--c-ink)
-GREY        = "#5A6776"   # secondary / disabled text, quadrant labels (--c-ink-3)
-GRID        = "#D7DDE3"   # gridlines, reference lines (--c-grid)
-WHITE       = "#FFFFFF"   # text on filled (green/red) buttons
-
-GREEN       = "#1C8B53"   # Pressure Gain / PASS (--c-gain)
-GREEN_SOFT  = "#E2F1E9"
-RED         = "#D2243A"   # Down sweep / live cursor / FAIL (--c-down)
-RED_SOFT    = "#FBE6E8"
-BLUE        = "#2563C9"   # Up sweep / primary signal (--c-up)
-BLUE_SOFT   = "#E5EDF9"
-PURPLE      = "#7C42B4"   # Leakage annotation (--c-leak)
-PURPLE_SOFT = "#F0E8F7"
-PANEL_2     = "#E6EBEF"   # neutral tag background (No Load Drift / default)
-AMBER       = "#C9810B"   # warning / out-of-tolerance lamp
-
-_FONT_STACK = ["Tahoma", "MS Sans Serif", "Segoe UI", "Arial", "DejaVu Sans"]
-
-
-def _apply_theme() -> None:
-    """Apply the classic panel palette/typography globally via rcParams."""
-    mpl.rcParams.update({
-        "font.family":       "sans-serif",
-        "font.sans-serif":   _FONT_STACK,
-        "figure.facecolor":  PANEL,
-        "axes.facecolor":    PLOT_BG,
-        "axes.edgecolor":    INK,
-        "axes.labelcolor":   INK,
-        "axes.titlecolor":   INK,
-        "axes.linewidth":    1.0,
-        "axes.grid":         False,
-        "axes.spines.top":   True,
-        "axes.spines.right": True,
-        "grid.color":        GRID,
-        "grid.linewidth":    0.5,
-        "xtick.color":       INK,
-        "ytick.color":       INK,
-        "text.color":        INK,
-    })
-
-
-_apply_theme()
-
-
-# ===========================================================================
-# 2. Widget styling
-# ===========================================================================
-def _hide_frame(ax: Axes) -> None:
-    """Remove an Axes' border: no patch edge and no spines."""
-    ax.patch.set_edgecolor("none")
-    ax.patch.set_linewidth(0)
-    for spine in ax.spines.values():
-        spine.set_visible(False)
-
-
-def style_button(btn: Button, fill: str, text_color: str = INK,
-                 bold: bool = True, fontsize: float = 11) -> None:
-    """Give a matplotlib Button a flat, rectangular fill (no border)."""
-    _hide_frame(btn.ax)
-    recolor_button(btn, fill, text_color)
-    btn.label.set_fontsize(fontsize)
-    btn.label.set_fontweight("bold" if bold else "normal")
-
-
-def recolor_button(btn: Button, fill: str, text_color: str = INK) -> None:
-    """Update an already-styled button's fill/label colors, removing hover overlay."""
-    btn.ax.patch.set_facecolor(fill)
-    btn.color = fill
-    btn.hovercolor = fill
-    btn.label.set_color(text_color)
-
-
-_CARD_UNIT_W = 0.17     # card-width fraction kept free for the unit text
-
-
-def _draw_indicator_card(fig: Figure, rect: Sequence[float], label: str, unit: str,
-                         value_color: str = INK):
-    """
-    Create a dedicated Axes styled as an indicator card (caption + big
-    colored value + unit, with a small source tag left of the unit).
-    *rect* is its initial [x0, y0, w, h] in figure-fraction — pin it to a
-    fixed pixel size/position afterward so it survives window resizes like
-    a button.
-    Returns (card_ax, value_text, tag_text).
-    """
-    card_ax = fig.add_axes(rect)
-    card_ax.set_xticks([])
-    card_ax.set_yticks([])
-    _hide_frame(card_ax)
-    card_ax.patch.set_facecolor(PLOT_BG)
-    card_ax.patch.set_edgecolor(GRID)
-    card_ax.patch.set_linewidth(1)
-
-    pad = 0.06
-    card_ax.text(pad, 0.74, label.upper(), transform=card_ax.transAxes,
-                 fontsize=6.5, color=GREY, fontweight="bold", ha="left", va="center")
-    value_text = card_ax.text(pad, 0.32, "--", transform=card_ax.transAxes,
-                              fontsize=13, color=value_color, fontweight="bold", ha="left", va="center")
-    card_ax.text(1 - pad, 0.32, unit, transform=card_ax.transAxes,
-                 fontsize=7.5, color=GREY, ha="right", va="center")
-    # Which test (or "Live") the value came from; right edge leaves room
-    # for the unit (up to "gpm").
-    tag_text = card_ax.text(1 - pad - _CARD_UNIT_W, 0.32, "", transform=card_ax.transAxes,
-                            fontsize=6.5, color=GREY, fontstyle="italic", ha="right", va="center")
-    return card_ax, value_text, tag_text
-
-
-# ===========================================================================
-# 3. Pixel-pinned layout
-# ===========================================================================
-# matplotlib positions widgets in figure fractions, so a button grows and
-# drifts when the window is resized.  A "pin" stores a rule that recomputes
-# an artist's figure-fraction position from the current window size in
-# pixels; every pinned artist is re-placed on each resize_event.  Axes and
-# Text both expose set_position(), so one registry serves both.
-_PositionRule = Callable[[float, float], Sequence[float]]   # (w_px, h_px) -> position
-
-
-def _pin(fig: Figure, artist, rule: _PositionRule) -> None:
-    """Keep *artist* (an Axes or Text) at ``rule(w_px, h_px)`` on every
-    resize, and apply it now.  Re-pinning an artist replaces its old rule
-    in place, so earlier-pinned artists are still placed first."""
-    entries = getattr(fig, "_pinned_artists", None)
-    if entries is None:
-        entries = fig._pinned_artists = []
-        fig.canvas.mpl_connect("resize_event", lambda _evt: _reposition_pinned(fig))
-
-    for i, (existing, _rule) in enumerate(entries):
-        if existing is artist:
-            entries[i] = (artist, rule)
-            break
-    else:
-        entries.append((artist, rule))
-
-    _reposition_pinned(fig)
-
-
-def _reposition_pinned(fig: Figure) -> None:
-    w_px, h_px = fig.get_size_inches() * fig.dpi
-    if w_px <= 0 or h_px <= 0:
-        return
-    for artist, rule in fig._pinned_artists:
-        # One bad/stale entry must not stop the rest from repositioning, nor
-        # raise out of the resize_event callback.
-        try:
-            artist.set_position(rule(w_px, h_px))
-        except Exception as exc:
-            print(f"[Plotter] pinned reposition failed for {artist!r}: {exc}")
-
-
-def _above_left(ref_ax: Axes, x_offset_px: float, gap_px: float,
-                w_px: float, h_px: float) -> Tuple[float, float]:
-    """Figure-fraction point *x_offset_px* right of *ref_ax*'s left edge and
-    *gap_px* above its top edge."""
-    ref_bbox = ref_ax.get_position()
-    return ref_bbox.x0 + x_offset_px / w_px, ref_bbox.y1 + gap_px / h_px
-
-
-def _pin_axes_top_right(fig: Figure, ax: Axes, *, width_px: float, height_px: float,
-                        right_px: float, top_px: float) -> None:
-    """Anchor *ax* to a fixed pixel box measured from the top-right corner of *fig*."""
-    def rule(w_px, h_px):
-        x0 = 1.0 - (right_px + width_px) / w_px
-        y0 = 1.0 - (top_px + height_px) / h_px
-        return [x0, y0, width_px / w_px, height_px / h_px]
-
-    _pin(fig, ax, rule)
-
-
-def _pin_axes_above_left(fig: Figure, ax: Axes, ref_ax: Axes, *, width_px: float,
-                         height_px: float, x_offset_px: float = 0.0, gap_px: float) -> None:
-    """Anchor *ax* to a fixed pixel size above *ref_ax*'s top-left corner."""
-    def rule(w_px, h_px):
-        x0, y0 = _above_left(ref_ax, x_offset_px, gap_px, w_px, h_px)
-        return [x0, y0, width_px / w_px, height_px / h_px]
-
-    _pin(fig, ax, rule)
-
-
-
-def pin_axes_flush(fig: Figure, ax: Axes, *, width_px: float, height_px: float,
-                   right_of: Optional[Axes] = None, gap_right_px: float = 0.0,
-                   above: Axes, gap_top_px: float = 0.0) -> None:
-    """
-    Anchor *ax* to a fixed pixel size, flush against other (fraction-based)
-    axes so the alignment holds at any window size: its bottom edge sits
-    *gap_top_px* above *above*'s top edge, and its right edge is either
-    *gap_right_px* left of *right_of* or flush with *above*'s right edge.
-    """
-    def rule(w_px, h_px):
-        above_bbox = above.get_position()
-        if right_of is not None:
-            x1 = right_of.get_position().x0 - gap_right_px / w_px
-        else:
-            x1 = above_bbox.x1
-        x0 = x1 - width_px / w_px
-        y0 = above_bbox.y1 + gap_top_px / h_px
-        return [x0, y0, width_px / w_px, height_px / h_px]
-
-    _pin(fig, ax, rule)
-
-
-# ===========================================================================
-# 4. Toolbar add-ons (status lamp and plot-loop timing; Tk and Qt)
-# ===========================================================================
-_LampSetter = Callable[[str, str], None]      # set_status(name, detail="")
-
-
-def _tk_toolbar(fig: Figure):
-    """Return the figure's Tk navigation toolbar, or None on other backends."""
-    toolbar = getattr(getattr(fig.canvas, "manager", None), "toolbar", None)
-    if toolbar is None or not hasattr(toolbar, "winfo_children"):
-        return None
-    return toolbar
-
-
-def _qt_toolbar(fig: Figure):
-    """Return the figure's Qt navigation toolbar (a QToolBar), or None."""
-    toolbar = getattr(getattr(fig.canvas, "manager", None), "toolbar", None)
-    if toolbar is None or not hasattr(toolbar, "addWidget") or hasattr(toolbar, "winfo_children"):
-        return None
-    return toolbar
-
-
-def _qt_push_right(toolbar) -> None:
-    """Make widgets added to a Qt toolbar from now on sit at its right end."""
-    from matplotlib.backends.qt_compat import QtWidgets
-
-    if not hasattr(toolbar, "locLabel"):            # matplotlib's expanding label already does it
-        spacer = QtWidgets.QWidget(toolbar)
-        spacer.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding,
-                             QtWidgets.QSizePolicy.Policy.Preferred)
-        toolbar.addWidget(spacer)
-
-
-def _add_qt_toolbar_label(toolbar, color: str = INK):
-    """Add a plain text label to a Qt toolbar (after anything added before
-    it). Returns the QLabel."""
-    from matplotlib.backends.qt_compat import QtWidgets
-
-    label = QtWidgets.QLabel(toolbar)
-    label.setStyleSheet(f"color: {color};")
-    label.setContentsMargins(0, 0, 14, 0)
-    toolbar.addWidget(label)
-    return label
-
-
-def _add_qt_status_lamp(toolbar, colors: Dict[str, str], initial: str) -> _LampSetter:
-    """Add a "● STATUS  detail" lamp to a Qt toolbar (after anything added
-    before it). Returns set_status(name, detail=""); unknown names show in GREY."""
-    from html import escape
-    from matplotlib.backends.qt_compat import QtWidgets
-
-    label = QtWidgets.QLabel(toolbar)
-    label.setContentsMargins(0, 0, 8, 0)
-    toolbar.addWidget(label)
-    shown: List[Tuple[str, str]] = []
-
-    def set_status(name: str, detail: str = "") -> None:
-        if shown and shown[0] == (name, detail):
-            return                                   # unchanged: don't touch the widget
-        shown[:] = [(name, detail)]
-        color = colors.get(name, GREY)
-        text = (f'<span style="color:{color}; font-size:13pt">&#9679;</span>&nbsp;'
-                f'<b style="color:{color}">{escape(name.upper())}</b>')
-        if detail:
-            text += f'&nbsp;&nbsp;<span style="color:{GREY}">{escape(detail)}</span>'
-        label.setText(text)
-
-    set_status(initial)
-    return set_status
-
-
-def _style_toolbar(toolbar) -> None:
-    """Recolor the Tk navigation toolbar (and all its children) to match the theme."""
-    def recolor(widget) -> None:
-        for option in ("background", "highlightbackground", "activebackground"):
-            try:
-                widget.configure({option: PANEL})
-            except Exception:
-                pass
-        try:
-            widget.configure(foreground=INK)
-        except Exception:
-            pass
-        for child in widget.winfo_children():
-            recolor(child)
-
-    recolor(toolbar)
-
-
-def _add_status_lamp(toolbar, colors: Dict[str, str], initial: str) -> _LampSetter:
-    """Pack a "● STATUS  detail" lamp at the Tk toolbar's right edge.
-    Returns set_status(name, detail=""); unknown names show in GREY."""
-    import tkinter as tk
-
-    frame = tk.Frame(toolbar, background=PANEL)
-    frame.pack(side=tk.RIGHT, padx=(0, 4))
-
-    dot = tk.Label(frame, text="●", background=PANEL, font=("TkDefaultFont", 11))
-    dot.grid(row=0, column=0, padx=(0, 3))
-    text = tk.Label(frame, font=("TkDefaultFont", 9, "bold"), background=PANEL)
-    text.grid(row=0, column=1, sticky="w")
-    info = tk.Label(frame, font=("TkDefaultFont", 9), foreground=GREY, background=PANEL)
-    info.grid(row=0, column=2, padx=(6, 0), sticky="w")
-    shown: List[Tuple[str, str]] = []
-
-    def set_status(name: str, detail: str = "") -> None:
-        if shown and shown[0] == (name, detail):
-            return                                   # unchanged: don't touch the widgets
-        shown[:] = [(name, detail)]
-        color = colors.get(name, GREY)
-        dot.configure(foreground=color)
-        text.configure(text=name.upper(), foreground=color)
-        info.configure(text=detail)
-
-    set_status(initial)
-    return set_status
-
-
-def _add_toolbar_label(toolbar, color: str = INK):
-    """Pack a plain text Label on the toolbar's right side (left of anything
-    packed there before it). Returns the Tk Label."""
-    import tkinter as tk
-
-    frame = tk.Frame(toolbar, background=PANEL)
-    frame.pack(side=tk.RIGHT, padx=(0, 4))
-    label = tk.Label(frame, text="", font=("TkDefaultFont", 9, "normal"),
-                     foreground=color, background=PANEL)
-    label.grid(row=0, column=0, padx=(0, 0), sticky="w")
-    return label
-
-
-# ===========================================================================
-# 5. PlotSpec / AxisSpec
-# ===========================================================================
-@dataclass(frozen=True)
-class AxisSpec:
-    """One axis and its readout card."""
-    name: str               # axis title, e.g. "Spool Position" (shown as "Spool Position (in)")
-    unit: str               # e.g. "in"
-    half_range: float       # the axis view is ±half_range (fixed, or the empty plot's view with autoscale)
-    card: str               # readout card caption, e.g. "Spool Pos."
-    fmt: str = "{:.3f}"     # readout format
-    color: str = "#0F1620"  # readout value color
+from .config import TestStep
+from .datalog import DataLogger, ResultsLog, RowsFor, RunInfo
+from .dock_pane import DockPane, Page
+from .window import (
+    BLUE,
+    GREY,
+    INK,
+    PANEL,
+    PLOT_BG,
+    PlotSpec,
+    PlotWindow,
+    pin_axes_flush,
+    recolor_button,
+    style_button,
+)
+
+
+class Hardware(Protocol):
+    """What XYPlotter needs from an application's test-stand hardware."""
+
+    def connect(self) -> None: ...
+    def disconnect(self, quiet: bool = False) -> None: ...
 
     @property
-    def label(self) -> str:
-        return f"{self.name} ({self.unit})" if self.unit else self.name
+    def is_connected(self) -> bool: ...          # live idle readings available
+
+    @property
+    def replays_sweeps(self) -> bool: ...        # sweeps come from simulation files
+
+    def status_detail(self) -> str: ...          # one line for the status lamp
+    def read_idle(self) -> Tuple[float, float, float]: ...   # (x, left, right)
+
+    def start_sweep(self, test_id: int, mode: str, data_queue: queue.Queue,
+                    abort_event: threading.Event) -> threading.Thread:
+        """Sweep on a thread that puts (test_id, x, y, left, right) on data_queue."""
+        ...
 
 
 @dataclass(frozen=True)
-class PlotSpec:
-    """What an application's XY plot shows."""
-    title: str                              # window title before a test sets one
-    x: AxisSpec
-    left: AxisSpec                          # primary Y axis (ax)
-    right: AxisSpec                         # secondary Y axis (right_ax, a twin of ax)
-    left_series_ids: frozenset = frozenset()   # series drawn on the left axis; the rest on the right
-    autoscale: bool = False                 # fit the axes to the data, or keep ±half_range
-    right_guides: Tuple[float, ...] = ()    # dashed guide levels on the right axis (minor gridlines)
-    quadrant_labels: Dict[str, Tuple[float, float]] = field(default_factory=dict)  # text -> axes fraction
-    header_marker: str = ""                 # clear() keeps the results box up to the line holding this
-    zero_button: bool = True                # "Zero" button after the X card (display only)
+class Selection:
+    """One selector option: the tests a Start runs, and its tag colors.
+
+    With show_steps the selector shows, while each test runs, the name of
+    the first option without show_steps that holds it (e.g. "All Sequence"
+    shows "4-Way Lap", "No Load Drift", ...)."""
+    name: str
+    test_ids: Tuple[int, ...]
+    ink: str = INK
+    soft: str = PANEL
+    show_steps: bool = False
 
 
-# ===========================================================================
-# 6. XYPlotter
-# ===========================================================================
-# Status lamp states (see XYPlotter.set_daq_status).
-_LAMP_COLORS: Dict[str, str] = {
-    "Acquiring":   BLUE,
-    "DAQ Ready":   GREEN,
-    "DAQ Offline": AMBER,
-    "Standby":     GREY,
-}
+# ---------------------------------------------------------------------------
+# Selector widget
+# ---------------------------------------------------------------------------
 
-# Widget row above the graph, in pixels.
-_ROW_GAP_PX   = 8      # gap between the graph's top edge and the widget row
-_CARD_W_PX    = 160    # X card
-_READING_CARD_W_PX = 145   # left / right reading cards (row still clears the test selector at 1000 px)
-_ZERO_W_PX    = 50     # Zero button next to the X card
-_CARD_H_PX    = 34
-_CARD_GAP_PX  = 10     # horizontal gap between cards
-_SETTINGS_W_PX     = 40    # settings (gear) button, right of Start; row height (_CARD_H_PX)
-_SETTINGS_RIGHT_PX = 10    # its gap from the window's right edge
-_SETTINGS_GAP_PX   = 8     # least gap from the Start button (narrow windows)
+class Dropdown:
+    """A button that opens a list of options under it, rendered as a colored
+    tag chip (dot + colored label) matching the design-system TestTag.jsx look."""
 
-# A full canvas redraw costs ~100 ms here (mostly text rendering).  After
-# each redraw, wait at least this multiple of its cost before the next, so
-# the GUI stays free for window moves/resizes and input between redraws.
-_DRAW_HEADROOM = 1.5
-# Between sweeps, live DAQ readouts refresh at most this often (seconds):
-# each refresh costs a full redraw, and 2 Hz is easy to read.
-_IDLE_READ_S = 0.5
+    def __init__(self, ax: plt.Axes, options: Sequence[str],
+                 styles: Mapping[str, Tuple[str, str]],
+                 on_pick: Callable[[str], None], is_enabled: Callable[[], bool]):
+        self.options = tuple(options)
+        self.styles = dict(styles)            # name -> (ink color, soft tint background)
+        self.val = self.options[0]
+        self._on_pick = on_pick
+        self._is_enabled = is_enabled
+        self.btn = Button(ax, self.val)
+        self.btn.on_clicked(self._open)
+        style_button(self.btn, fill=PANEL, text_color=INK)
 
-# Annotation placement (see XYPlotter.arrange_annotations).
-_LABEL_GAP_PX = 6      # minimum clearance between a label and other text
-_DATA_PAD_PX  = 6      # data within this distance of a label counts as covered (allows for marker size / line width)
-_MIN_ARROW_PX = 20     # keep at least this gap between a label and its point
-# A label's original offset sets its direction; positions are tried in that
-# direction first, then mirrored left/right, up/down, and both, each at these
-# multiples of the original distance (closest first).
-_LABEL_DIRECTIONS: Tuple[Tuple[int, int], ...] = ((1, 1), (-1, 1), (1, -1), (-1, -1))
-_LABEL_SCALES: Tuple[float, ...] = (0.35, 0.5, 0.65, 0.8, 1.0, 1.3, 1.7)
-_FLIP_HA = {"left": "right", "right": "left"}
-_FLIP_VA = {"top": "bottom", "bottom": "top"}
+        self.btn.label.set_ha("left")
+        self.btn.label.set_position((0.18, 0.5))
+        self.dot, = ax.plot([0.08], [0.5], marker="o", markersize=7,
+                             transform=ax.transAxes, clip_on=False)
+        ax.plot([0.92], [0.5], marker="v", markersize=5, color=GREY, transform=ax.transAxes)
 
-SeriesKey = int | str          # raw int for live data; str for overlay artists
-DataPoint = Tuple[SeriesKey, float, float, float, float]   # id, x, y, left reading, right reading
-LabelLayout = Tuple[Tuple[float, float], str, str]         # (xyann offset in points, ha, va)
+        self._apply_tag_style(self.val)
 
+    def _apply_tag_style(self, name: str) -> None:
+        ink, soft = self.styles.get(name, (INK, PANEL))
+        recolor_button(self.btn, fill=soft, text_color=ink)
+        self.dot.set_color(ink)
 
-class _LabelCandidate(NamedTuple):
-    """One scored label position (see XYPlotter._place_label)."""
-    tier:    int        # 0 clean + original direction, 1 clean, 2 original direction + no clash, 3 other
-    clashes: int        # leaves the plot (1) + overlapped text boxes
-    covered: int        # plotted points / line samples under the label
-    gap:     float      # px from the arrow tip to the label box
-    layout:  LabelLayout
-    box:     Bbox
+    def show(self, name: str) -> None:
+        """Display *name*, styled like that option, without changing the
+        selection (``val``) — e.g. the test running inside "All Sequence"."""
+        self.btn.label.set_text(name)
+        self._apply_tag_style(name)
+        self.btn.ax.figure.canvas.draw_idle()
 
+    def restore(self) -> None:
+        """Display the selected option again."""
+        self.show(self.val)
 
-class _SettableText(Protocol):
-    def set_text(self, s: str) -> None: ...
+    def select(self, name: str) -> None:
+        """Select option *name*, as if picked from the list."""
+        self.val = name
+        self.restore()
+        self._on_pick(name)
+
+    def _open(self, _event) -> None:
+        if self._is_enabled():
+            name = _pick_from_menu(self.btn.ax, self.options)
+            if name is not None:
+                self.select(name)
 
 
-class _TkLabelText:
-    """Adapts a Tk Label to the same `.set_text(...)` interface as a
-    matplotlib Text, so callers don't need to care which one they have."""
+def _pick_from_menu(ax: plt.Axes, labels: Sequence[str]) -> Optional[str]:
+    """Show a menu of *labels* under the button *ax* and wait for a pick;
+    None if it is dismissed."""
+    fig = ax.figure
+    canvas = fig.canvas
+    window = getattr(canvas.manager, "window", None)
+    if window is None:
+        return None
+    # The button's bottom-left corner and width, in canvas pixels from the top-left.
+    bbox = ax.get_window_extent()
+    x_px, y_px = bbox.x0, fig.bbox.height - bbox.y0
 
-    def __init__(self, label) -> None:
-        self._label = label
+    if hasattr(window, "winfo_toplevel"):
+        import tkinter as tk
 
-    def set_text(self, s: str) -> None:
-        self._label.configure(text=s)
+        widget = canvas.get_tk_widget()
+        picked: List[str] = []
+        menu = tk.Menu(widget, tearoff=0)
+        for label in labels:
+            menu.add_command(label=label, command=lambda label=label: picked.append(label))
+        try:
+            menu.tk_popup(widget.winfo_rootx() + int(x_px), widget.winfo_rooty() + int(y_px))
+        finally:
+            menu.grab_release()
+        widget.update()                 # let the pick land before reading it
+        return picked[0] if picked else None
+
+    from matplotlib.backends.qt_compat import QtCore, QtWidgets
+
+    ratio = getattr(canvas, "device_pixel_ratio", 1) or 1
+    menu = QtWidgets.QMenu(canvas)
+    menu.setMinimumWidth(int(bbox.width / ratio))
+    # The graph's light colors, also when Windows uses a dark theme.
+    menu.setStyleSheet(f"QMenu {{ background: {PLOT_BG}; color: {INK}; border: 1px solid {GREY}; }} "
+                       f"QMenu::item {{ padding: 5px 16px; }} "
+                       f"QMenu::item:selected {{ background: {BLUE}; color: {PLOT_BG}; }}")
+    for label in labels:
+        menu.addAction(label)
+    action = menu.exec(canvas.mapToGlobal(QtCore.QPoint(int(x_px / ratio), int(y_px / ratio))))
+    menu.deleteLater()
+    return action.text() if action is not None else None
 
 
-class _QtLabelText:
-    """Adapts a Qt QLabel to the same `.set_text(...)` interface."""
-
-    def __init__(self, label) -> None:
-        self._label = label
-
-    def set_text(self, s: str) -> None:
-        self._label.setText(s)
-
-
-
-def _empty_series() -> Dict[str, list]:
-    return {"X": [], "Y": []}
-
-
-def _keep_header(text: str, marker: str) -> str:
-    """Return *text* up to and including its first line holding *marker*
-    (all of it when there is none, or no marker), newline-terminated."""
-    kept: List[str] = []
-    for line in text.split("\n"):
-        kept.append(line)
-        if marker and marker in line:
-            break
-    return "\n".join(kept) + "\n"
-
+# ---------------------------------------------------------------------------
+# XYPlotter
+# ---------------------------------------------------------------------------
 
 class XYPlotter:
-    """Live XY plotter with a QMH-style background command loop."""
+    """Parent class of an XY-plotter application: subclass it and implement
+    analyse().  Its live plot is a PlotWindow, ``self.window``."""
 
-    # ------------------------------------------------------------------
-    # Construction
-    # ------------------------------------------------------------------
-
-    def __init__(self, spec: PlotSpec, update_interval: int = 10) -> None:
+    def __init__(
+        self,
+        *,
+        spec: PlotSpec,
+        hw: Hardware,
+        tests: Mapping[int, TestStep],
+        selections: Sequence[Selection],
+        part_number: str,
+        test_stand: str,
+        log_dir: str,
+        raw_log_columns: Mapping[int, str],
+        results_file: str,
+        rows_for: RowsFor,
+        auto_serial_number: bool = True,
+        transient_modes: Sequence[str] = (),
+        update_interval: int = 50,
+    ) -> None:
         """
         Args:
-            spec:            what the plot shows: axes, readout cards, ranges,
-                             guides, and which series use the left axis.
-            update_interval: GUI timer interval in milliseconds (how often
-                             queued data is taken in; redraws are paced
-                             separately — see _redraw_if_needed).
+            spec:            the plot's axes and look.
+            hw:              the test-stand hardware.
+            tests:           test_id -> TestStep (test_id is the series ID).
+            selections:      the selector's options, in list order.
+            part_number:     shown in the header and used in log names.
+            test_stand:      shown in the window title and logged.
+            log_dir:         folder for the raw logs and results_file.
+            raw_log_columns: test_id -> raw log column stem, in column order.
+            results_file:    results.csv file name in log_dir.
+            rows_for:        an application's results.csv rows for one test.
+            auto_serial_number: generate the S/N in preUUT instead of asking.
+            transient_modes: modes whose result line shows only until the
+                             next result (kept out of the running text).
         """
+        if not selections:
+            raise ValueError("XYPlotter needs at least one selector option")
         self.spec = spec
-        self._interval = update_interval
-        self._left_ids = frozenset(spec.left_series_ids)
+        self.hw = hw
+        self.tests = dict(tests)
+        self.selections = tuple(selections)
+        self.part_number: str = part_number
+        self.serial_number: str = ""          # set in preUUT()
+        self.test_stand = test_stand
+        self.log_dir = log_dir
+        self.raw_log_columns = dict(raw_log_columns)
+        self.auto_serial_number = auto_serial_number
+        self.transient_modes = frozenset(transient_modes)
+        self._is_executing: bool = False
+        self._test_selector: Optional[Dropdown] = None
 
-        self._init_state()
-        self._build_figure()
-        self._build_axes()
-        self._build_header()
-        self._build_indicators()
-        self._build_run_button()
-        self._build_settings_button()    # after Start: it is placed beside it
-        self._start_background_thread()
-        self._start_animation()
+        # Running text for the info box; accumulates across a Start's tests.
+        self._result_text: str = ""
 
-    def _init_state(self) -> None:
-        """Data stores, queues, thread events, and host-provided callbacks."""
-        # series_data: persistent store for every plotted series
-        self.series_data: Dict[SeriesKey, Dict[str, list]] = {}
-        # lines: matplotlib artists keyed by series_id (live lines + overlays)
-        self.lines: Dict[SeriesKey, plt.Line2D] = {}
-        # dynamic_annotations: post-sweep artist list (cleared on reset)
-        self.dynamic_annotations: List[plt.Annotation] = []
+        # A run is this session (one S/N): its results go to results.csv as
+        # each test finishes, and its curves to one raw log at the end, both
+        # under _run_id (the raw log's file name, fixed by the first result).
+        self._results_log = ResultsLog(os.path.join(log_dir, results_file), rows_for)
+        self._run_id: Optional[str] = None
+        self._run_curves: Dict[int, Dict[str, list]] = {}   # test_id -> curve for the raw log
+        self._finished_ids: set = set()                     # test_ids analysed this run
 
-        self.is_running: bool = False
-        self._last_draw: float = 0.0          # perf_counter() of the last redraw
-        self._draw_cost: float = 0.0          # seconds the last redraw took
-        self._last_idle_read: float = 0.0     # perf_counter() of the last idle DAQ read
-        self._base_window_title: str = self.spec.title
-        self._part_info: str = ""             # "P/N: … | S/N: …", shown in the window title
-        self._last_timestamp: str = ""
+        self.window = self._make_window(update_interval)
+        # Tag each reading on the indicator cards with its test.
+        self.window.series_labels = {tid: step.label for tid, step in self.tests.items()}
+        # Between sweeps the indicators show live readings when the hardware
+        # is connected; otherwise they hold the last sweep values.
+        self.window.idle_reader = self.hw.read_idle
+        # Status lamp: ready when connected, offline otherwise, acquiring
+        # while a sweep runs — each with the hardware detail.
+        self.window.is_channels_ready = lambda: self.hw.is_connected
+        self.window.hardware_detail = self.hw.status_detail
 
-        # Host hooks (all optional; set by e.g. TestProgram):
-        # idle_reader() -> (x, left, right) is polled every frame while no
-        # sweep is running, so the indicators show live sensor values between
-        # tests instead of "--".
-        self.idle_reader: Optional[Callable[[], Tuple[float, float, float]]] = None
-        # is_channels_ready() -> bool drives the lamp's "DAQ Ready" vs.
-        # "DAQ Offline" state while idle.
-        self.is_channels_ready: Optional[Callable[[], bool]] = None
-        # hardware_detail() -> str is shown next to the lamp, e.g.
-        # "PXI_4300 not connected · sweeps replay simulation files".
-        self.hardware_detail: Optional[Callable[[], str]] = None
-        # series_labels[series_id] names the test a series belongs to; it
-        # tags readings on the left/right cards (e.g. "PG", "Leak").
-        self.series_labels: Dict[SeriesKey, str] = {}
-        # on_settings() runs when the settings (gear) button is clicked.
-        self.on_settings: Optional[Callable[[], None]] = None
+        # The dock pane, folded until its arrow button is clicked.
+        pages = self.pane_pages()
+        self._pane = DockPane(self.window.fig, pages)
+        self.window.btn_pane.ax.set_visible(bool(pages))
+        if pages:
+            self.window.on_toggle_pane = self._toggle_pane
+        self.selection_changed(self._selection())
 
-        # Thread-safe queues
-        self.data_queue:  queue.Queue[DataPoint] = queue.Queue()
-        self.event_queue: queue.Queue[dict]      = queue.Queue()
+    # ------------------------------------------------------------------
+    # Application hooks
+    # ------------------------------------------------------------------
 
-        # Display-only shifts (see set_display_offset): (dx, dy) per owning
-        # series, which overlays and annotations follow.  series_data always
-        # keeps the measured values (they are what gets logged).
-        self._display_offsets: Dict[SeriesKey, Tuple[float, float]] = {}
-        self._overlay_owner:   Dict[SeriesKey, SeriesKey] = {}    # overlay key -> owner
-        # Series drawn live with baseline(data) on 0 (see zero_series_live).
-        self._live_zero: Dict[SeriesKey, Callable[[Optional[np.ndarray]], Optional[float]]] = {}
-        self._arrange_pending: bool = False       # set on resize, done on the next frame
+    def analyse(self, test_id: int, mode: str, data_xy: np.ndarray) -> str:
+        """Analyse a finished test's curve (columns x, y; raw values), draw
+        its annotations and log its result (log_result).  Returns the line
+        for the results box ("" for none)."""
+        raise NotImplementedError
 
-        # Thread lifecycle
-        self._stop_event = threading.Event()
-        self.abort_event = threading.Event()
+    def prepare_display(self, test_id: int, mode: str) -> None:
+        """Per-test display setup before the sweep starts (optional)."""
 
-    def _build_figure(self) -> None:
-        """Figure, primary axes, window title, toolbar styling/lamp, canvas events."""
-        self.fig: Figure
-        self.ax:  Axes
-        self.fig, self.ax = plt.subplots(figsize=(10, 5), dpi=100)
-        self.fig.subplots_adjust(top=0.9, bottom=0.1, left=0.1, right=0.92)
-        self.ax.grid(False)
-        if self.fig.canvas.manager is not None:
-            self.fig.canvas.manager.set_window_title(self._base_window_title)
+    def track_sweep(self, test_id: int, done: bool) -> None:
+        """Follow a running sweep (optional).  Called on the GUI thread many
+        times a second while the sweep runs, so return quickly, and once
+        with *done* when it has ended or was stopped."""
 
-        self._toolbar = _tk_toolbar(self.fig)            # Tk only: also hosts readouts
-        qt_toolbar = _qt_toolbar(self.fig)
-        self._set_daq_status: _LampSetter
-        self._qt_timing_label = None                     # Qt: plot-loop timing, left of the lamp
-        if self._toolbar is not None:
-            _style_toolbar(self._toolbar)
-            self._set_daq_status = _add_status_lamp(self._toolbar, _LAMP_COLORS, initial="Standby")
-        elif qt_toolbar is not None:
-            _qt_push_right(qt_toolbar)
-            self._qt_timing_label = _add_qt_toolbar_label(qt_toolbar, color=GREY)
-            self._set_daq_status = _add_qt_status_lamp(qt_toolbar, _LAMP_COLORS, initial="Standby")
-        else:
-            self._set_daq_status = lambda _status, _detail="": None
+    def selection_changed(self, selection: Selection) -> None:
+        """The operator picked *selection* in the selector; also called once
+        at the start (optional)."""
 
-        self.fig.canvas.mpl_connect("close_event", self._on_close)
-        self.fig.canvas.mpl_connect("key_press_event", self._on_key)
-        # Label offsets are in points but the data scales with the window,
-        # so re-check annotation clearance after a resize (see _on_resize).
-        self.fig.canvas.mpl_connect("resize_event", self._on_resize)
+    def pane_pages(self) -> List[Page]:
+        """The dock pane's pages, one tab each; none by default (no pane)."""
+        return []
 
-    def _build_axes(self) -> None:
-        """Left (primary) axis, right axis, quadrant labels, guides, and the
-        live-point markers.
+    # ------------------------------------------------------------------
+    # Window setup and events
+    # ------------------------------------------------------------------
 
-        With spec.autoscale, every axis autoscales to what is drawn (see
-        _autoscale) and the spec ranges (±half_range) are only the view of
-        the empty plot until the first samples arrive.  Without it, the spec
-        ranges are fixed."""
-        spec = self.spec
-        ax = self.ax
-        ax.set_xlabel(spec.x.label)
-        ax.set_ylabel(spec.left.label)
+    def _window_title(self, title: str) -> str:
+        return f"{title} | Test Stand: {self.test_stand}"
 
-        self.right_ax: Axes = ax.twinx()
-        self.right_ax.set_ylabel(spec.right.label)
-        self.right_ax.grid(False)
-        self._show_default_view()
+    def _make_window(self, update_interval: int) -> PlotWindow:
+        p = PlotWindow(self.spec, update_interval=update_interval)
+        p.set_window_title(self._window_title(self.spec.title))
+        p.set_part_info(self.part_number, self.serial_number)
+        p.part_text.set_text(self._result_text)
 
-        # Guides on the right axis, drawn as minor gridlines rather than
-        # lines: an axhline counts toward the data limits and would hold the
-        # autoscaled axis open.  A guide outside the view is simply not drawn.
-        self.right_ax.yaxis.set_minor_locator(FixedLocator(list(spec.right_guides)))
-        self.right_ax.yaxis.remove_overlapping_locs = False   # keep a guide that lands on a major tick
-        self.right_ax.tick_params(axis="y", which="minor", length=0)
-        self.right_ax.grid(True, axis="y", which="minor", color=GRID, linestyle="--", linewidth=1)
+        p.btn_run.on_clicked(self._on_restart)
+        p.fig.canvas.mpl_connect("close_event", self._on_window_close)
+        p.fig.canvas.mpl_connect("key_press_event", self._on_key)
 
-        # Disable the toolbar's "x=... y=..." cursor readout — the indicators
-        # and live markers cover that need.
-        ax.format_coord = lambda x, y: ""
-        self.right_ax.format_coord = lambda x, y: ""
+        # Align Start with the graph outline — right edge flush with the
+        # axes' right spine, bottom edge a fixed gap above its top spine —
+        # recomputed on every resize, so the alignment holds at any window
+        # size.  Same height as the indicator row so it reads as one strip.
+        pin_axes_flush(p.fig, p.btn_run.ax, width_px=90, height_px=34,
+                       above=p.ax, gap_top_px=8)
 
-        for label, (x, y) in spec.quadrant_labels.items():
-            ax.annotate(label, xy=(x, y), xycoords="axes fraction",
-                        fontsize=14, fontweight="bold", color=GREY,
-                        ha="center", va="center")
+        ax_selector = p.fig.add_axes([0.60, 0.86, 0.18, 0.05])
+        pin_axes_flush(p.fig, ax_selector, width_px=180, height_px=34,
+                       right_of=p.btn_run.ax, gap_right_px=8,
+                       above=p.ax, gap_top_px=8)
 
-        # Live tracking dots for the newest sample of the active sweep
-        self.live_point_ax, = ax.plot([], [], marker="o", color=RED, markersize=5, zorder=10)
-        self.live_point_right, = self.right_ax.plot([], [], marker="o", color=RED, markersize=5, zorder=10)
-
-    def _build_header(self) -> None:
-        """Result text box and plot-loop timing readout.  (P/N and S/N are
-        shown in the window title — see set_part_info.)"""
-        # Result/info text, pinned to the upper-right corner of the axes
-        self.part_text = self.ax.text(
-            0.98, 0.95, "",
-            transform=self.ax.transAxes,
-            fontsize=10, family="monospace",
-            verticalalignment="top", horizontalalignment="right",
-            multialignment="left", color=INK,
-            bbox=dict(boxstyle="square,pad=0.5",
-                      facecolor=PLOT_BG, edgecolor="none", linewidth=0),
+        self._test_selector = Dropdown(
+            ax_selector,
+            [s.name for s in self.selections],
+            {s.name: (s.ink, s.soft) for s in self.selections},
+            on_pick=lambda _name: self.selection_changed(self._selection()),
+            is_enabled=lambda: not self._is_executing,
         )
-
-        # Timing diagnostic — on the toolbar (left of the status lamp) when
-        # there is one (Tk or Qt); otherwise as figure text in the bottom-right corner.
-        self.timing_text: _SettableText
-        if self._toolbar is not None:
-            self.timing_text = _TkLabelText(_add_toolbar_label(self._toolbar, color=GREY))
-            self.timing_text.set_text("Plot Loop: -- ms")
-        elif self._qt_timing_label is not None:
-            self.timing_text = _QtLabelText(self._qt_timing_label)
-            self.timing_text.set_text("Plot Loop: -- ms")
-        else:
-            self.timing_text = self.fig.text(
-                0.998, 0.03, "Plot Loop: -- ms",
-                fontsize=8, family="monospace",
-                verticalalignment="bottom", horizontalalignment="right", color=GREY,
-            )
-
-    def _build_indicators(self) -> None:
-        """Live readouts in the row above the graph, on every backend:
-        [X card] [Zero] [left card] [right card].  (The settings
-        button sits right of Start: see _build_settings_button.)
-
-        Cards are anchored a fixed gap above the graph's top edge (not the
-        figure's), so they never drift into the plot on short windows.
-        """
-        self._indicator_values: Dict[str, _SettableText] = {}
-        self._indicator_tags: Dict[str, Text] = {}       # source tag per card
-
-        x_offset = 0
-        spec = self.spec
-        for key, axis in (("x", spec.x), ("left", spec.left), ("right", spec.right)):
-            width = _CARD_W_PX if key == "x" else _READING_CARD_W_PX
-            card_ax, value_text, tag_text = _draw_indicator_card(
-                self.fig, [0.1, 0.9, 0.1, 0.05], axis.card, axis.unit, axis.color
-            )
-            _pin_axes_above_left(
-                self.fig, card_ax, self.ax, width_px=width, height_px=_CARD_H_PX,
-                x_offset_px=x_offset, gap_px=_ROW_GAP_PX,
-            )
-            self._indicator_values[key] = value_text
-            self._indicator_tags[key] = tag_text
-            x_offset += width + _CARD_GAP_PX
-
-            if key == "x" and spec.zero_button:    # Zero button right after the X card
-                ax_zero = self.fig.add_axes([0.1, 0.9, 0.05, 0.05])
-                self.btn_zero_x = Button(ax_zero, "Zero")
-                self.btn_zero_x.on_clicked(self._zero_x)
-                style_button(self.btn_zero_x, fill=PANEL_2, text_color=INK,
-                             bold=False, fontsize=8)
-                _pin_axes_above_left(
-                    self.fig, ax_zero, self.ax, width_px=_ZERO_W_PX, height_px=_CARD_H_PX,
-                    x_offset_px=x_offset, gap_px=_ROW_GAP_PX,
-                )
-                x_offset += _ZERO_W_PX + _CARD_GAP_PX
-
-    def _build_settings_button(self) -> None:
-        """Settings (gear) button right of the Start button, near the
-        window's right edge, in line with the indicator row; calls
-        on_settings.  Built after the Start button, so on a resize it is
-        placed after it (pins are applied in order)."""
-        ax_settings = self.fig.add_axes([0.01, 0.9, 0.04, 0.06])
-        self.btn_settings = Button(ax_settings, "\u2699")
-        self.btn_settings.on_clicked(self._open_settings)
-        style_button(self.btn_settings, fill=PANEL_2, text_color=INK, bold=False, fontsize=20)
-        self.btn_settings.label.set_fontfamily("DejaVu Sans")   # has the gear; Tahoma does not
-
-        def rule(w_px, h_px):
-            # Near the window's right edge (never closer to Start than
-            # _SETTINGS_GAP_PX), with the row's height and bottom, so its top
-            # and bottom line up with Start and the indicator cards.
-            x0 = max(1.0 - (_SETTINGS_RIGHT_PX + _SETTINGS_W_PX) / w_px,
-                     self.btn_run.ax.get_position().x1 + _SETTINGS_GAP_PX / w_px)
-            y0 = self.ax.get_position().y1 + _ROW_GAP_PX / h_px
-            return [x0, y0, _SETTINGS_W_PX / w_px, _CARD_H_PX / h_px]
-
-        _pin(self.fig, ax_settings, rule)
-
-    def _open_settings(self, _event) -> None:
-        """Settings button: hand off to the host (on_settings)."""
-        if callable(self.on_settings):
-            try:
-                self.on_settings()
-            except Exception as exc:
-                print(f"[Plotter] on_settings failed: {exc}")
-
-    def _build_run_button(self) -> None:
-        """Start/Stop button, pinned to the figure's top-right corner."""
-        ax_run = self.fig.add_axes([0.80, 0.93, 0.12, 0.05])
-        self.btn_run = Button(ax_run, "Start")
-        self.btn_run.on_clicked(self._toggle_run)
-        style_button(self.btn_run, fill=GREEN, text_color=WHITE, bold=False, fontsize=9)
-        _pin_axes_top_right(self.fig, ax_run, width_px=90, height_px=26, right_px=20, top_px=15)
-
-    @property
-    def left_series_ids(self) -> frozenset:
-        """Series IDs drawn on the left axis rather than the right one."""
-        return self._left_ids
-
-    @property
-    def stop_event(self) -> threading.Event:
-        """Public handle so callers can check/wait without touching internals."""
-        return self._stop_event
-
-    # ------------------------------------------------------------------
-    # Background command loop (QMH)
-    # ------------------------------------------------------------------
-
-    def _start_background_thread(self) -> None:
-        self._event_thread = threading.Thread(
-            target=self._event_loop, daemon=True
-        )
-        self._event_thread.start()
-
-    def _event_loop(self) -> None:
-        """Service event_queue until EXIT; the get() timeout lets the loop
-        notice _stop_event even when no commands arrive."""
-        while not self._stop_event.is_set():
-            try:
-                cmd_dict = self.event_queue.get(timeout=self._interval / 1000.0)
-            except queue.Empty:
-                continue
-            self._handle_command(cmd_dict)
-
-    def _handle_command(self, cmd_dict: dict) -> None:
-        cmd = cmd_dict.get("cmd", "")
-        if cmd == "START":
-            self._clear_data_queue()   # drop stale samples from a previous run
-        elif cmd == "EXIT":
-            self._stop_event.set()
-        # "STOP" needs no work here: stop() has already set abort_event.
-
-    def _clear_data_queue(self) -> None:
-        with self.data_queue.mutex:
-            self.data_queue.queue.clear()
-
-    # ------------------------------------------------------------------
-    # Timer-driven consumer (GUI thread)
-    # ------------------------------------------------------------------
-
-    def _start_animation(self) -> None:
-        self._timer = self.fig.canvas.new_timer(interval=self._interval)
-        self._timer.add_callback(self._update_plot)
-        self._timer.start()
-
-    def wait(self, seconds: float) -> None:
-        """Let the GUI run for *seconds* (e.g. while a sweep streams in).
-        Unlike plt.pause, this does not force a redraw on every call;
-        redraws follow _redraw_if_needed's pacing."""
-        self.fig.canvas.start_event_loop(seconds)
-
-    def _update_plot(self, _frame=None) -> None:
-        """One timer tick.  Never raises: an exception escaping a GUI timer
-        callback can stop the timer, which silently freezes the plot."""
-        try:
-            self._update_plot_impl()
-            self._redraw_if_needed()
-        except Exception as exc:
-            print(f"[Plotter] _update_plot frame failed, skipping: {exc}")
-
-    def _redraw_if_needed(self) -> None:
-        """Redraw the canvas only when something on it changed (the figure is
-        stale), and no sooner than _DRAW_HEADROOM × the last redraw's cost
-        after it — so an idle window costs nothing and a streaming one leaves
-        the GUI time to handle window moves and input between redraws."""
-        if not self.fig.stale:
-            return
-        now = time.perf_counter()
-        if now - self._last_draw < max(self._interval / 1000.0, _DRAW_HEADROOM * self._draw_cost):
-            return
-        if self._draw_cost:
-            self.timing_text.set_text(f"Plot Loop: {self._draw_cost * 1000:.1f} ms")
-        self._last_draw = now
-        self.fig.canvas.draw()
-        self._draw_cost = time.perf_counter() - now
-
-    def _update_plot_impl(self) -> None:
-        self._refresh_window_title()
-
-        newest = self._drain_data_queue()
-        if newest is not None:
-            self._apply_live_zero()
-            for sid in self.lines:
-                self._redraw_line(sid)
-            self._show_live_sample(*newest)
-            self._autoscale()
-        elif not self.is_running:
-            self._poll_idle()
-
-        if self._arrange_pending:
-            self._arrange_pending = False
-            self.arrange_annotations()
-
-    def _drain_data_queue(self) -> Optional[DataPoint]:
-        """Append every queued sample to series_data; return the newest one
-        (None when the queue was empty)."""
-        newest: Optional[DataPoint] = None
-        while True:
-            try:
-                series_id, x, y, left, right = self.data_queue.get_nowait()
-            except queue.Empty:
-                return newest
-            self._ensure_series(series_id)
-            self.series_data[series_id]["X"].append(x)
-            self.series_data[series_id]["Y"].append(y)
-            newest = (series_id, x, y, left, right)
-
-    def _apply_live_zero(self) -> None:
-        """Keep each live-zeroed series drawn with its baseline on 0."""
-        for series_id, baseline in self._live_zero.items():
-            base = baseline(self.get_series_xy(series_id))
-            if base is not None:
-                self._set_offset(series_id, 0.0, -base)
-
-    def _show_live_sample(self, series_id: SeriesKey, x: float, y: float,
-                          left: float, right: float) -> None:
-        """Move the live marker to the newest sample (where it is drawn,
-        including any display shift) and update the readouts (measured values).
-        A sample without a position or value (NaN: no DAQ reading) is skipped."""
-        if not (x == x and y == y):
-            return
-        dx, dy = self._offset_of(series_id)
-        if series_id in self._left_ids:
-            self.live_point_ax.set_data([x + dx], [y + dy])
-            self.live_point_right.set_data([], [])
-        else:
-            self.live_point_right.set_data([x + dx], [y + dy])
-            self.live_point_ax.set_data([], [])
-        self._show_readings(x, left, right, source=self.series_labels.get(series_id, ""))
-
-    def _poll_idle(self) -> None:
-        """Between sweeps: refresh the lamp and, when the DAQ channels are
-        ready, show live sensor readings.  Without a ready DAQ the readouts
-        keep their last values (e.g. the end of the last sweep) instead of
-        showing a disconnected DAQ's zeros.
-
-        Only runs while is_running is False so this never reads the same
-        nidaqmx Task as the sweep thread.  Errors are logged and swallowed —
-        see _update_plot for why nothing may escape a frame."""
-        ready = True                      # no readiness hook: assume the reader is live
-        if callable(self.is_channels_ready):
-            try:
-                ready = bool(self.is_channels_ready())
-            except Exception as exc:
-                print(f"[Plotter] is_channels_ready failed: {exc}")
-                ready = False
-            self.set_daq_status("DAQ Ready" if ready else "DAQ Offline", self._hardware_detail())
-        if not ready or not callable(self.idle_reader):
-            return
-        now = time.perf_counter()
-        if now - self._last_idle_read < _IDLE_READ_S:
-            return
-        self._last_idle_read = now
-
-        try:
-            x, left, right = self.idle_reader()
-        except Exception as exc:
-            print(f"[Plotter] idle_reader failed, skipping this frame: {exc}")
-        else:
-            if x != x and left != left and right != right:
-                return                    # no reading yet (all NaN): keep the readouts
-            self._show_readings(x, left, right, source="Live")
-
-    def _show_readings(self, x: float, left: float, right: float, source: str = "") -> None:
-        """Write the X, left and right cards; left and right are tagged with
-        *source* (the test, or "Live").  A NaN reading means "not measured":
-        that card keeps its last value and tag."""
-        if x == x:                        # not NaN
-            self._indicator_values["x"].set_text(self.spec.x.fmt.format(x))
-        for key, value, axis in (("left", left, self.spec.left), ("right", right, self.spec.right)):
-            if value == value:            # not NaN
-                self._indicator_values[key].set_text(axis.fmt.format(value))
-                self._indicator_tags[key].set_text(source)
-
-    def _refresh_window_title(self, force: bool = False) -> None:
-        """Show "<base title> | P/N: … | S/N: … | <timestamp>"; only touches
-        the window when the second changes (or *force*)."""
-        timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
-        if not force and timestamp == self._last_timestamp:
-            return
-        self._last_timestamp = timestamp
-        if self.fig.canvas.manager is not None:
-            parts = (self._base_window_title, self._part_info, timestamp)
-            self.fig.canvas.manager.set_window_title(" | ".join(p for p in parts if p))
-
-    def _ensure_series(self, series_id: SeriesKey) -> None:
-        """Create series_data entry and a blank Line2D on first encounter."""
-        if series_id in self.series_data:
-            return
-        self.series_data[series_id] = _empty_series()
-        ax = self.ax if series_id in self._left_ids else self.right_ax
-        line, = ax.plot(
-            [], [], marker="s", markersize=3, color=GREY,
-            linewidth=0, markerfacecolor="white", markeredgecolor=GREY,
-        )
-        self.lines[series_id] = line
-
-    # ------------------------------------------------------------------
-    # Public control API
-    # ------------------------------------------------------------------
-
-    def start(self) -> None:
-        """Start (or resume) data acquisition."""
-        self.is_running = True
-        self.abort_event.clear()
-        self._paint_run_button("Stop", fill=RED, text_color=WHITE)
-        self.set_daq_status("Acquiring", self._hardware_detail())
-        self.event_queue.put({"cmd": "START"})
-
-    def stop(self) -> None:
-        """Pause data acquisition without resetting state (the readouts keep
-        their last values)."""
-        self.is_running = False
-        self.abort_event.set()
-        self._paint_run_button("Start", fill=GREEN, text_color=WHITE)
-        self._clear_live_markers()
-        self.event_queue.put({"cmd": "STOP"})
-
-    def set_idle(self) -> None:
-        """Disable the run button after a test completes."""
-        self._leave_running(button_enabled=False)
-
-    def set_ready(self) -> None:
-        """Re-enable the run button (e.g. after loading new data)."""
-        self._leave_running(button_enabled=True)
-
-    def clear(self, _event=None) -> None:
-        """Reset all plotted data, annotations, and result text."""
-        self.set_ready()
-
-        for key in self.series_data:
-            self.series_data[key] = _empty_series()
-            if key in self.lines:
-                self.lines[key].set_data([], [])
-        self._display_offsets.clear()
-        self._overlay_owner.clear()
-        self._live_zero.clear()
-        self._show_default_view()
-
-        for ann in self.dynamic_annotations:
-            try:
-                ann.remove()
-            except ValueError:
-                pass
-        self.dynamic_annotations.clear()
-
-        self._clear_data_queue()
-        self.part_text.set_text(_keep_header(self.part_text.get_text(), self.spec.header_marker))
-        self._reset_live_readouts()
-        self.fig.canvas.draw_idle()
-
-    def get_series_xy(self, series_id: SeriesKey) -> Optional[np.ndarray]:
-        """
-        Return a clean (N, 2) float array for *series_id*, or None.
-
-        Rows containing NaN are removed.  Returns None when no data exists
-        or all rows are invalid.
-        """
-        entry = self.series_data.get(series_id)
-        if not entry or not entry["X"]:
-            return None
-        arr = np.column_stack((entry["X"], entry["Y"]))
-        arr = arr[~np.isnan(arr).any(axis=1)]
-        return arr if len(arr) > 0 else None
-
-    def add_overlay_series(
-        self,
-        key: str,
-        x: list,
-        y: list,
-        artist: plt.Artist,
-        owner: Optional[SeriesKey] = None,
-    ) -> None:
-        """Register an overlay line (fit, mask, intercept) so it is tracked.
-        An overlay with an *owner* is drawn with that series' display shift."""
-        self.series_data[key] = {"X": x, "Y": y}
-        self.lines[key] = artist
-        if owner is None:
-            self._overlay_owner.pop(key, None)
-        else:
-            self._overlay_owner[key] = owner
-        self._autoscale()
-
-    def add_annotation(self, ann: plt.Annotation) -> None:
-        """Register a dynamic annotation for lifecycle management.  One
-        tagged with a ``series_id`` follows that series' display shift."""
-        dx, dy = self._display_offsets.get(getattr(ann, "series_id", None), (0.0, 0.0))
-        if dx or dy:
-            x, y = ann.xy
-            ann.xy = (x + dx, y + dy)
-        self.dynamic_annotations.append(ann)
-
-    # ------------------------------------------------------------------
-    # Display-only shifts
-    # ------------------------------------------------------------------
-    # A series, its overlays (add_overlay_series(owner=...)) and its
-    # annotations (series_id attribute) are given in measured coordinates
-    # and drawn moved together by one (dx, dy).  series_data keeps the
-    # measured values, so analysis and the datalog are unaffected.
-
-    def set_display_offset(self, owner: SeriesKey, dx: float, dy: float) -> None:
-        """Draw *owner*'s series, overlays and annotations moved by (dx, dy).
-        Ends live zeroing of *owner*; clear() resets every shift."""
-        self._live_zero.pop(owner, None)
-        self._set_offset(owner, dx, dy)
-        for sid in self.lines:
-            if self._owner_of(sid) == owner:
-                self._redraw_line(sid)
-        self._autoscale()
-        self.fig.canvas.draw_idle()
-
-    def zero_series_live(
-        self,
-        series_id: SeriesKey,
-        baseline: Callable[[Optional[np.ndarray]], Optional[float]],
-    ) -> None:
-        """While *series_id* streams in, keep it drawn shifted so that
-        ``baseline(its (N, 2) data)`` sits on 0 (e.g. analysis.leak_baseline).
-        Call before the sweep starts; set_display_offset() ends it."""
-        self._live_zero[series_id] = baseline
-
-    def _owner_of(self, series_id: SeriesKey) -> SeriesKey:
-        return self._overlay_owner.get(series_id, series_id)
-
-    def _offset_of(self, series_id: SeriesKey) -> Tuple[float, float]:
-        return self._display_offsets.get(self._owner_of(series_id), (0.0, 0.0))
-
-    def _set_offset(self, owner: SeriesKey, dx: float, dy: float) -> None:
-        """Record *owner*'s shift and move its annotations by the change."""
-        ox, oy = self._display_offsets.get(owner, (0.0, 0.0))
-        if (dx, dy) == (ox, oy):
-            return
-        self._display_offsets[owner] = (dx, dy)
-        for ann in self.dynamic_annotations:
-            if getattr(ann, "series_id", None) == owner:
-                x, y = ann.xy
-                ann.xy = (x + dx - ox, y + dy - oy)
-
-    def _redraw_line(self, series_id: SeriesKey) -> None:
-        """Push series_data[series_id] (plus any display shift) to its line."""
-        line = self.lines.get(series_id)
-        entry = self.series_data.get(series_id)
-        if line is None or entry is None:
-            return
-        dx, dy = self._offset_of(series_id)
-        if dx or dy:
-            line.set_data([x + dx for x in entry["X"]], [y + dy for y in entry["Y"]])
-        else:
-            line.set_data(entry["X"], entry["Y"])
-
-    def _show_default_view(self) -> None:
-        """The spec view (±half_range on each axis).  With spec.autoscale,
-        autoscaling is left on so the first samples replace it, and an axis
-        that gets no data in a run keeps this view.  Without it, autoscaling
-        is off and this view stays for the whole run."""
-        spec, auto = self.spec, self.spec.autoscale
-        self.ax.set_xlim(-spec.x.half_range, spec.x.half_range, auto=auto)
-        self.ax.set_ylim(-spec.left.half_range, spec.left.half_range, auto=auto)
-        self.right_ax.set_ylim(-spec.right.half_range, spec.right.half_range, auto=auto)
-        for axes in (self.ax, self.right_ax):
-            # Forget cleared curves, or a pending autoscale brings their range back.
-            axes.relim()
-
-    def _autoscale(self) -> None:
-        """Fit every axis to what is drawn, display shifts included: x to the
-        curves on both axes (they share it), each y axis to its own curves.
-        An axis with nothing on it keeps its range.  Autoscaling is switched
-        back on first, so a toolbar pan or zoom lasts until the plot next
-        changes (new samples, overlays or a display shift).  Does nothing
-        when spec.autoscale is off: the axes keep the spec view."""
-        if not self.spec.autoscale:
-            return
-        both = (self.ax, self.right_ax)
-        for axes in both:
-            axes.relim()             # set_data does not update the data limits
-            axes.set_autoscale_on(True)
-        for axes in both:            # only after both relims: the shared x uses both
-            axes.autoscale_view()
-
-    def arrange_annotations(self) -> None:
-        """
-        Keep every dynamic annotation's label inside the plot and clear of
-        the other labels, the results box, and the quadrant letters.
-
-        Labels are handled in the order they were added and placed as close
-        to their point as they can be (see _place_label): the original offset
-        gives the direction, and _LABEL_SCALES the distances tried.
-        Annotations whose anchor point is outside the plot are skipped
-        (matplotlib does not draw them).  Only label positions change —
-        never the anchor (arrow tip).
-        """
-        get_renderer = getattr(self.fig.canvas, "get_renderer", None)
-        if get_renderer is None or not self.dynamic_annotations:
-            return
-        try:
-            renderer = get_renderer()
-            plot_box = self.ax.get_window_extent(renderer)
-            placed = {id(a) for a in self.dynamic_annotations}
-            obstacles = [
-                self._text_box_px(t, renderer).padded(_LABEL_GAP_PX)
-                for ax in (self.ax, self.right_ax) for t in ax.texts
-                if id(t) not in placed and t.get_visible() and t.get_text().strip()
-            ]
-            points = self._data_points_px()
-            for ann in self.dynamic_annotations:
-                if not self._anchor_in_plot(ann, plot_box):
-                    continue
-                box = self._place_label(ann, renderer, plot_box, obstacles, points)
-                obstacles.append(box.padded(_LABEL_GAP_PX))
-        except Exception as exc:
-            # Layout is cosmetic; never let it break a test run.
-            print(f"[Plotter] arrange_annotations failed: {exc}")
-            return
-        self.fig.canvas.draw_idle()
-
-    def _text_box_px(self, text: Text, renderer) -> Bbox:
-        """Pixel box of *text*, grown by its background box's padding (if any)."""
-        box = text.get_window_extent(renderer)
-        patch = text.get_bbox_patch()
-        if patch is None:
-            return box
-        pad_pt = text.get_fontsize() * getattr(patch.get_boxstyle(), "pad", 0.3)
-        return box.padded(pad_pt * self.fig.dpi / 72.0)
-
-    @staticmethod
-    def _anchor_in_plot(ann: plt.Annotation, plot_box: Bbox) -> bool:
-        if ann.xycoords != "data" or ann.axes is None:
-            return True
-        x, y = ann.axes.transData.transform(ann.xy)
-        return bool(plot_box.contains(x, y))
-
-    def _data_points_px(self) -> np.ndarray:
-        """Pixel positions occupied by plotted series and overlays: every
-        data point, plus a point every few pixels along drawn lines (fits,
-        PG slope)."""
-        chunks = []
-        for line in self.lines.values():
-            if not isinstance(line, Line2D) or not line.get_visible():
-                continue
-            xy = np.column_stack((np.asarray(line.get_xdata(), float),
-                                  np.asarray(line.get_ydata(), float)))
-            xy = xy[np.isfinite(xy).all(axis=1)]
-            if not len(xy):
-                continue
-            px = line.get_transform().transform(xy)
-            chunks.append(px)
-            if line.get_linestyle() in ("None", "", " ") or line.get_linewidth() <= 0:
-                continue
-            for a, b in zip(px[:-1], px[1:]):
-                n = int(np.hypot(*(b - a)) // 4)
-                if n > 1:
-                    chunks.append(a + np.linspace(0.0, 1.0, n + 1)[1:-1, None] * (b - a))
-        return np.vstack(chunks) if chunks else np.empty((0, 2))
-
-    @staticmethod
-    def _place_label(ann: plt.Annotation, renderer, plot_box: Bbox,
-                     obstacles: List[Bbox], points: np.ndarray) -> Bbox:
-        """
-        Move *ann*'s label as close to its point as possible; return its pixel box.
-
-        Positions are every direction × distance in _LABEL_DIRECTIONS ×
-        _LABEL_SCALES.  A position *clashes* if it leaves the plot or overlaps
-        other text, and *covers* data if plotted points/lines lie under it;
-        positions closer than _MIN_ARROW_PX to the point are skipped.  The
-        lowest tier wins (see _LabelCandidate), then fewest clashes, least
-        data covered, closest:
-          0. clean (no clash, no data) in the original direction;
-          1. clean in another direction;
-          2. original direction, clash-free;
-          3. anything else.
-        The original direction is scored first; when it already has a usable
-        tier-0 position the other directions cannot win and are skipped.
-        """
-        if not hasattr(ann, "_preferred_layout"):
-            ann._preferred_layout = (tuple(ann.xyann), ann.get_ha(), ann.get_va())
-        (dx, dy), ha, va = ann._preferred_layout
-        tip_x, tip_y = ann.axes.transData.transform(ann.xy) if ann.axes is not None else (0.0, 0.0)
-
-        def score(direction: int, scale: float) -> _LabelCandidate:
-            sx, sy = _LABEL_DIRECTIONS[direction]
-            layout = ((sx * dx * scale, sy * dy * scale),
-                      _FLIP_HA.get(ha, ha) if sx < 0 else ha,
-                      _FLIP_VA.get(va, va) if sy < 0 else va)
-            ann.xyann = layout[0]
-            ann.set_ha(layout[1])
-            ann.set_va(layout[2])
-            ann.update_positions(renderer)
-            box = Text.get_window_extent(ann, renderer)   # label only, not the arrow
-
-            gap = float(np.hypot(max(box.x0 - tip_x, tip_x - box.x1, 0.0),
-                                 max(box.y0 - tip_y, tip_y - box.y1, 0.0)))
-            outside = not (box.x0 >= plot_box.x0 and box.x1 <= plot_box.x1
-                           and box.y0 >= plot_box.y0 and box.y1 <= plot_box.y1)
-            clashes = int(outside) + sum(box.overlaps(o) for o in obstacles)
-            near = box.padded(_DATA_PAD_PX)
-            covered = int(((points[:, 0] >= near.x0) & (points[:, 0] <= near.x1)
-                           & (points[:, 1] >= near.y0) & (points[:, 1] <= near.y1)).sum())
-            clean = clashes == 0 and covered == 0
-            same = direction == 0
-            tier = 0 if clean and same else 1 if clean else 2 if same and clashes == 0 else 3
-            return _LabelCandidate(tier, clashes, covered, gap, layout, box)
-
-        candidates = [score(0, s) for s in _LABEL_SCALES]
-        if not any(c.tier == 0 and c.gap >= _MIN_ARROW_PX for c in candidates):
-            candidates += [score(d, s) for d in range(1, len(_LABEL_DIRECTIONS))
-                           for s in _LABEL_SCALES]
-
-        usable = [c for c in candidates if c.gap >= _MIN_ARROW_PX] or candidates
-        best = min(usable, key=lambda c: (c.tier, c.clashes, c.covered, c.gap))
-
-        xyann, ha_best, va_best = best.layout
-        ann.xyann = xyann
-        ann.set_ha(ha_best)
-        ann.set_va(va_best)
-        return best.box
-
-    def set_window_title(self, title: str) -> None:
-        self._base_window_title = title
-        self._refresh_window_title(force=True)
-
-    def set_part_info(self, part_number: str, serial_number: str) -> None:
-        """Show the part/serial number in the window title."""
-        self._part_info = f"P/N: {part_number or '—'} | S/N: {serial_number or '—'}"
-        self._refresh_window_title(force=True)
-
-    def set_daq_status(self, status: str, detail: str = "") -> None:
-        """Switch the toolbar's status lamp to one of "Acquiring", "DAQ Ready",
-        "DAQ Offline", or "Standby", with optional *detail* text beside it.
-        No-op when there's no Tk or Qt toolbar."""
-        self._set_daq_status(status, detail)
-
-    def _hardware_detail(self) -> str:
-        if not callable(self.hardware_detail):
-            return ""
-        try:
-            return self.hardware_detail()
-        except Exception as exc:
-            print(f"[Plotter] hardware_detail failed: {exc}")
-            return ""
-
-    # ------------------------------------------------------------------
-    # Internal helpers and event handlers
-    # ------------------------------------------------------------------
-
-    def _paint_run_button(self, label: str, *, fill: str, text_color: str) -> None:
-        self.btn_run.label.set_text(label)
-        recolor_button(self.btn_run, fill=fill, text_color=text_color)
-
-    def _leave_running(self, *, button_enabled: bool) -> None:
-        """Drop out of the running state, showing "Start" either enabled
-        (green) or disabled (greyed out).  The live markers are cleared; the
-        readouts hold their last values until live readings or a new run."""
-        self.is_running = False
-        self.btn_run.set_active(button_enabled)
-        if button_enabled:
-            self._paint_run_button("Start", fill=GREEN, text_color=WHITE)
-        else:
-            self._paint_run_button("Start", fill=PANEL, text_color=GREY)
-        self.fig.canvas.draw_idle()
-        self._clear_live_markers()
-
-    def _clear_live_markers(self) -> None:
-        self.live_point_ax.set_data([], [])
-        self.live_point_right.set_data([], [])
-
-    def _reset_live_readouts(self) -> None:
-        """Clear the live-point markers and the X/left/right readouts."""
-        self._clear_live_markers()
-        for value_text in self._indicator_values.values():
-            value_text.set_text("--")
-        for tag_text in self._indicator_tags.values():
-            tag_text.set_text("")
-
-    def _toggle_run(self, _event) -> None:
-        if self.is_running:
-            self.stop()
-        else:
-            self.start()
-
-    def _zero_x(self, _event) -> None:
-        """Reset the X readout to 0 (display only)."""
-        self._indicator_values["x"].set_text(self.spec.x.fmt.format(0.0))
-
-    def _on_resize(self, _event) -> None:
-        """Label offsets are in points but the data scales with the window,
-        so re-arrange labels — once, on the next animation frame, rather
-        than for every event of a drag-resize."""
-        self._arrange_pending = True
-
-    def _on_close(self, _event) -> None:
-        self._stop_event.set()
-        self.abort_event.set()
-        self.event_queue.put({"cmd": "EXIT"})
-        self.is_running = False
-        self._timer.stop()
+        return p
+
+    def _toggle_pane(self) -> None:
+        """Arrow button: unfold or fold the dock pane, also while a test runs."""
+        self._pane.toggle()
+        self.window.set_pane_open(self._pane.is_open)
+
+    def _on_window_close(self, _event) -> None:
+        self.postUUT()
 
     def _on_key(self, event) -> None:
+        """Keyboard shortcuts mirroring button clicks (F8 = Start)."""
         key = str(getattr(event, "key", "") or "").lower()
         if key == "f8":
-            self._toggle_run(event)
-        elif key == "f4":
-            try:
-                plt.close(self.fig)
-            except Exception:
-                pass
+            self._on_restart(event)
+
+    def _selection(self) -> Selection:
+        name = self._test_selector.val if self._test_selector else self.selections[0].name
+        return next((s for s in self.selections if s.name == name), self.selections[0])
+
+    def _step_name(self, test_id: int) -> Optional[str]:
+        """The selector name shown while *test_id* runs inside a group."""
+        return next((s.name for s in self.selections
+                     if not s.show_steps and test_id in s.test_ids), None)
+
+    def _on_restart(self, _event) -> None:
+        """Run the selected tests when the operator clicks Start."""
+        if not self.window.is_running or self._is_executing:
+            return
+
+        selection = self._selection()
+        self._keep_all_curves()           # Start clears the plot
+        self.window.clear()
+        self._result_text = ""
+        self.reset_run_display()
+        self.window.part_text.set_text("")
+
+        if not self.window.is_running:
+            self.window.start()
+
+        # During a show_steps selection the selector shows the test being
+        # run, then goes back to the selection (finished or stopped).
+        show_each = selection.show_steps and self._test_selector is not None
+        try:
+            for tid in selection.test_ids:
+                if not self.window.is_running or self.window.abort_event.is_set():
+                    break
+                name = self._step_name(tid) if show_each else None
+                if name:
+                    self._test_selector.show(name)
+                self.execute(tid)
+        finally:
+            if show_each:
+                self._test_selector.restore()
+
+        if self.window.is_running:
+            self.window.set_ready()
+
+    def reset_run_display(self) -> None:
+        """Called on each Start after the plot is cleared: drop per-Start
+        state (optional)."""
+
+    # ------------------------------------------------------------------
+    # Test lifecycle (matches original LabVIEW convention)
+    # ------------------------------------------------------------------
+
+    def startup(self) -> None:
+        """System-level initialisation (hardware power-on, self-test, etc.)."""
+        self.hw.connect()
+
+    def preUUT(self) -> None:
+        """Part-level setup before the first test run."""
+        print(f"\n--- {self.spec.title} Setup | P/N: {self.part_number} ---")
+        if self.auto_serial_number:
+            # SN + local time to the second: unique per session, and free of
+            # "_" so the raw log's name stays {P/N}_{S/N}_{YYYYMMDD_HHMMSS}.csv.
+            self.serial_number = time.strftime("SN%Y%m%d%H%M%S")
+            print(f"Serial Number: {self.serial_number} (auto)")
+        else:
+            self.serial_number = input("Enter Serial Number: ").strip()
+        self.window.set_part_info(self.part_number, self.serial_number)
+
+    def execute(self, test_id: int) -> None:
+        """
+        Run a single test identified by *test_id*: acquire its sweep, then
+        analyse it and render the results on the plot.
+        """
+        step = self.tests.get(test_id)
+        if step is None:
+            return
+
+        self._is_executing = True
+        try:
+            self.window.set_window_title(self._window_title(step.title))
+            self.prepare_display(test_id, step.mode)
+            self._acquire(test_id, step.mode)
+            if self.window.is_running:
+                self._analyse_and_annotate(test_id, step.mode)
+        finally:
+            self._is_executing = False
+
+    def postUUT(self) -> None:
+        """Post-test teardown: flush results, save the raw log, release."""
+        try:
+            self._results_log.flush()     # rows a locked results.csv held back
+            self._keep_all_curves()
+            DataLogger(self.log_dir, self.raw_log_columns).save(
+                series_data=self._run_curves,
+                part_number=self.part_number,
+                serial_number=self.serial_number,
+                file_name=self._run_id,
+            )
+        finally:
+            # Release the hardware even if saving the datalog fails.
+            self.release()
+
+    def release(self, quiet: bool = False) -> None:
+        """Release the test-stand hardware.  Safe to call again."""
+        self.hw.disconnect(quiet=quiet)
+
+    # ------------------------------------------------------------------
+    # Acquisition and analysis
+    # ------------------------------------------------------------------
+
+    def _acquire(self, test_id: int, mode: str) -> None:
+        """Run the sweep and wait until it has been fully plotted."""
+        self.window.start()
+        sweep_thread = self.hw.start_sweep(test_id, mode, self.window.data_queue, self.window.abort_event)
+
+        tracking = True
+        while sweep_thread.is_alive() or not self.window.data_queue.empty():
+            if not self.window.is_running or self.window.abort_event.is_set():
+                break
+            tracking = tracking and self._track(test_id, done=False)
+            self.window.wait(0.01)       # let the GUI run; redraws are paced by the window
+        if tracking and self.window.is_running:
+            self._track(test_id, done=True)
+
+    def _track(self, test_id: int, done: bool) -> bool:
+        """Call track_sweep.  An error is printed, never raised, so it can't
+        stop the test; False then, to stop tracking this sweep."""
+        try:
+            self.track_sweep(test_id, done)
+            return True
+        except Exception as exc:          # noqa: BLE001 — see docstring
+            print(f"[Program] sweep tracking stopped: {exc}")
+            return False
+
+    def _analyse_and_annotate(self, test_id: int, mode: str) -> None:
+        data_xy = self.window.get_series_xy(test_id)
+        if data_xy is None:
+            return
+        self._append_result_text(self.analyse(test_id, mode, data_xy), mode)
+        self._keep_curve(test_id, finished=True)
+        # Re-check label clearance now that this test's labels and result
+        # line are on the plot.
+        self.window.arrange_annotations()
+
+    def annotate(self, ann: plt.Annotation, test_id: int) -> None:
+        """Tag a freshly-created annotation with its series and register it."""
+        ann.series_id = test_id
+        self.window.add_annotation(ann)
+
+    # ------------------------------------------------------------------
+    # Run logging (results.csv rows and the raw log's curves)
+    # ------------------------------------------------------------------
+
+    def log_result(self, mode: str, result) -> None:
+        """Append one finished test's results to results.csv.  A logging
+        error is printed, never raised, so it can't stop the test or its
+        results box."""
+        if self._run_id is None:          # the run's raw log gets this name too
+            self._run_id = DataLogger.file_name(self.part_number, self.serial_number)
+        run = RunInfo(
+            run_id=self._run_id, part_number=self.part_number,
+            serial_number=self.serial_number, test_stand=self.test_stand,
+            simulated=self.hw.replays_sweeps,
+        )
+        try:
+            self._results_log.append(mode, result, run)
+        except Exception as exc:          # noqa: BLE001 — see docstring
+            print(f"[Program] {mode}: results not logged: {exc}")
+
+    def _keep_curve(self, test_id: int, finished: bool) -> None:
+        """Keep *test_id*'s curve for the run's raw log.  Every Start clears
+        the plot, so otherwise the log would hold only the last Start's
+        tests.  A finished test's curve is replaced only by a later finished
+        one; a partial one (stopped part-way) is kept only if the test never
+        finished."""
+        entry = self.window.series_data.get(test_id)
+        if test_id not in self.raw_log_columns or not entry or not entry["X"]:
+            return
+        if finished or test_id not in self._finished_ids:
+            self._run_curves[test_id] = {"X": list(entry["X"]), "Y": list(entry["Y"])}
+        if finished:
+            self._finished_ids.add(test_id)
+
+    def _keep_all_curves(self) -> None:
+        for test_id in self.raw_log_columns:
+            self._keep_curve(test_id, finished=False)
+
+    # ------------------------------------------------------------------
+    # Result text
+    # ------------------------------------------------------------------
+
+    def _append_result_text(self, new_text: str, mode: str) -> None:
+        if not new_text:
+            return
+        line = new_text.strip() + "\n"
+        # Transient results are shown until the next one, not kept.
+        if mode in self.transient_modes:
+            self.window.part_text.set_text(self._result_text + line)
+        else:
+            self._result_text += line
+            # Test stand is in the window title; P/N and S/N are repeated here
+            # so a saved plot image (which has no title bar) still records them.
+            display = self._result_text + f"P/N: {self.part_number}, S/N: {self.serial_number or '—'}"
+            self.window.part_text.set_text(display)
