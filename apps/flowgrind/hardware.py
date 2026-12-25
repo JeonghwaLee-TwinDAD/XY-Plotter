@@ -1,0 +1,262 @@
+"""
+apps/flowgrind/hardware.py
+--------------------------
+Flow Grind test-stand hardware: valve modes, the spool sweep, and the three
+sensors, read through the framework's AnalogInput.
+
+DAQ channel mapping — named aliases on DAQ_DEVICE (config.yaml daq.daq_device, set up in NI MAX)
+-----------------------------------------------------------------------------------------------
+  Position — ai0  (linear pot / encoder voltage → X axis)
+  Flow     — ai1  (flow transducer voltage     → Y axis, flow tests)
+  Pressure — ai2  (pressure transducer voltage → Y axis, PG/NoLoad tests)
+
+Implements the xyplotter.program.Hardware protocol.  Sweep samples go on the
+plotter's queue as (test_id, x, y, pressure, flow): pressure is the plot's
+left-axis reading, flow its right-axis reading.
+"""
+
+import queue
+import threading
+import time
+from typing import List, Optional, Tuple
+
+import numpy as np
+
+from xyplotter.daq import AnalogInput, load_xy_csv, replay_times, resolve_resource
+
+from .config import (
+    APP_DIR,
+    DAQ_DEVICE,
+    LAP_NULL_BAND,
+    LAP_PROFILE_DT,
+    LAP_RATE_CLOSE,
+    LAP_RATE_FAR,
+    SAMPLE_RATE,
+    SAMPLES_PER_READ,
+    SIM_CSV_STEP_DELAY,
+    SIMULATE_SWEEPS,
+    SIMULATION,
+    STROKE,
+    SWEEP_STEP_DELAY,
+    SWEEP_STEPS,
+    TEST_SEQUENCE,
+)
+
+# Channel aliases (name_to_assign_to_channel), added to the task in this
+# order — index in the averaged read matches the add order below.
+_CHANNELS = (("ai0", "Position"), ("ai1", "Flow"), ("ai2", "Pressure"))
+_CH_POSITION, _CH_FLOW, _CH_PRESSURE = 0, 1, 2
+
+_PRESSURE_MODES = ("PG", "NoLoad")              # their Y is pressure; the rest plot flow
+_LAP_MODES = ("3way-C1", "3way-C2", "4wayLap")  # swept with the slow-through-null profile
+
+
+def load_sim_csv(rel_path: str) -> List[Tuple[float, float]]:
+    """(x, y) samples of a sim CSV named relative to apps/flowgrind/."""
+    return load_xy_csv(resolve_resource(rel_path, APP_DIR))
+
+
+def sim_replay_profile(rel_path: str) -> Tuple[np.ndarray, np.ndarray]:
+    """(time s, spool position) of a simulation CSV as start_sweep replays
+    it: one sample every SIM_CSV_STEP_DELAY."""
+    xs = np.array([x for x, _y in load_sim_csv(rel_path)], dtype=float)
+    return replay_times(len(xs), SIM_CSV_STEP_DELAY), xs
+
+
+class HardwareInterface:
+    """The Flow Grind stand: DAQ (Position, Flow, Pressure), valves, sweep."""
+
+    def __init__(self) -> None:
+        self.daq = AnalogInput(DAQ_DEVICE, _CHANNELS, SAMPLE_RATE, SAMPLES_PER_READ,
+                               task_name="FlowGrindDAQ")
+
+    # ------------------------------------------------------------------
+    # Connection lifecycle (Hardware protocol)
+    # ------------------------------------------------------------------
+
+    def connect(self) -> None:
+        """Start the DAQ task, unless SIMULATION is on."""
+        if SIMULATION:
+            print("[Hardware] Running in SIMULATION mode.")
+            return
+        if self.daq.connect():
+            print("[Hardware] Connected to Test Stand DAQ/PLC.")
+
+    def disconnect(self, quiet: bool = False) -> None:
+        """Stop and close the DAQ task.  Safe to call more than once."""
+        self.daq.disconnect(quiet=True)
+        if not quiet:
+            print("[Hardware] Disconnected from Test Stand.")
+
+    @property
+    def is_connected(self) -> bool:
+        """True when the DAQ task runs (live idle readings are available)."""
+        return self.daq.connected
+
+    @property
+    def replays_sweeps(self) -> bool:
+        """True when test sweeps replay the sim CSVs instead of reading the
+        DAQ: SIMULATE_SWEEPS is on, or no DAQ task is connected."""
+        return SIMULATE_SWEEPS or not self.daq.connected
+
+    def status_detail(self) -> str:
+        """One line for the status lamp: DAQ state and where sweep data comes from."""
+        if SIMULATION:
+            daq = "simulation mode, no DAQ"
+        elif self.daq.connected:
+            daq = f"{self.daq.lines} at {SAMPLE_RATE} Hz"
+        else:
+            daq = f"{DAQ_DEVICE} not connected"
+        return f"{daq} · sweeps {'replay simulation files' if self.replays_sweeps else 'read the DAQ'}"
+
+    # ------------------------------------------------------------------
+    # Sensor reads
+    # ------------------------------------------------------------------
+
+    def read_all_channels(self) -> Tuple[float, float, float]:
+        """Mean voltages (position, flow, pressure); see AnalogInput.read_means
+        for zeros (no task) and NaN (no reading yet)."""
+        v = self.daq.read_means()
+        return float(v[_CH_POSITION]), float(v[_CH_FLOW]), float(v[_CH_PRESSURE])
+
+    def read_idle(self) -> Tuple[float, float, float]:
+        """(x, left, right) for the plotter's idle readouts: position,
+        pressure, flow (Hardware protocol)."""
+        x, flow, pressure = self.read_all_channels()
+        return x, pressure, flow
+
+    # ------------------------------------------------------------------
+    # Valve / actuator control
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _build_profile(
+        ramp_start: float,
+        null_upper: float,
+        null_lower: float,
+        ramp_end: float,
+        rate_far: float,
+        rate_close: float,
+        mode: str = "increasing",
+        dt: float = 0.015,
+    ) -> np.ndarray:
+        """Generate a position profile with varying sweep rates for the actuator."""
+        values = [ramp_start]
+        current = ramp_start
+
+        def step(target: float, rate: float):
+            nonlocal current
+            diff = target - current
+            if abs(diff) < 1e-6:
+                return
+            direction = np.sign(diff)
+            num_steps = int(np.ceil(abs(diff) / (rate * dt)))
+            if num_steps > 0:
+                step_vals = current + direction * rate * dt * np.arange(1, num_steps + 1)
+                step_vals[-1] = target
+                values.extend(step_vals.tolist())
+                current = target
+
+        if mode.lower() == "increasing":
+            step(null_lower, rate_far)
+            step(null_upper, rate_close)
+            step(ramp_end, rate_far)
+        elif mode.lower() == "decreasing":
+            step(null_upper, rate_far)
+            step(null_lower, rate_close)
+            step(ramp_end, rate_far)
+
+        return np.array(values)
+
+    def sweep_profile(self, mode: str) -> Tuple[np.ndarray, np.ndarray]:
+        """(time s, target spool position) of the live sweep for *mode*:
+        the lap tests ramp at LAP_RATE_FAR to the null band (±LAP_NULL_BAND),
+        cross it at LAP_RATE_CLOSE and ramp at LAP_RATE_FAR to the end; the
+        others are a linear STROKE → −STROKE sweep of SWEEP_STEPS steps.
+        Times are nominal (one step per LAP_PROFILE_DT or SWEEP_STEP_DELAY):
+        the live loop does not pace itself yet."""
+        if mode in _LAP_MODES:
+            targets = self._build_profile(
+                STROKE, LAP_NULL_BAND, -LAP_NULL_BAND, -STROKE,
+                LAP_RATE_FAR, LAP_RATE_CLOSE, "decreasing", LAP_PROFILE_DT
+            )
+            step = LAP_PROFILE_DT
+        else:
+            targets = np.linspace(STROKE, -STROKE, SWEEP_STEPS + 1)
+            step = SWEEP_STEP_DELAY
+        return np.arange(len(targets)) * step, targets
+
+    def set_valve_mode(self, mode: str) -> None:
+        """Configure test stand valves/solenoids for the requested test mode."""
+        print(f"[Hardware] Setting valve configuration to: {mode}")
+        # Replace with actual I/O writes (e.g., NI-DAQ digital output, PLC register)
+        time.sleep(0.05)
+
+    # ------------------------------------------------------------------
+    # Sweep (Hardware protocol)
+    # ------------------------------------------------------------------
+
+    def start_sweep(
+        self,
+        test_id: int,
+        mode: str,
+        data_queue: queue.Queue,
+        abort_event: threading.Event,
+        sim_file: Optional[str] = None,
+    ) -> threading.Thread:
+        """
+        Perform a full stroke sweep on a background thread.
+
+        When the sweeps are replayed (replays_sweeps), the test's sim CSV is
+        replayed; otherwise the live channels are read at each profile step.
+        Either way (test_id, x, y, pressure, flow) tuples go to data_queue.
+        """
+        def _sweep_task() -> None:
+            self.set_valve_mode(mode)
+
+            if self.replays_sweeps:
+                csv_rel = sim_file or (TEST_SEQUENCE[test_id].sim_file if test_id in TEST_SEQUENCE else None)
+                if csv_rel is None:
+                    print(f"[Hardware] No simulation CSV configured for test_id={test_id} ({mode}).")
+                    return
+                try:
+                    samples = load_sim_csv(csv_rel)
+                except OSError as exc:
+                    print(f"[Hardware] Failed to load simulation CSV ({csv_rel}): {exc}")
+                    return
+
+                print(f"[Hardware] Replaying simulation CSV ({csv_rel}) for {mode} ({len(samples)} pts)...")
+                for x, y in samples:
+                    if abort_event.is_set():
+                        break
+                    # The CSV holds only the plotted channel; the other is
+                    # unknown (NaN), so the readouts keep its last value.
+                    if mode in _PRESSURE_MODES:
+                        pressure, flow = y, float("nan")
+                    else:
+                        flow, pressure = y, float("nan")
+                    data_queue.put((test_id, float(x), float(y), float(pressure), float(flow)))
+                    time.sleep(SIM_CSV_STEP_DELAY)
+                print(f"[Hardware] Sweep for {mode} complete.")
+                return
+
+            print(f"[Hardware] Starting sweep for {mode}...")
+            _times, targets = self.sweep_profile(mode)
+
+            for target_x in targets:
+                if abort_event.is_set():
+                    break
+
+                # --- REPLACE BELOW: command motion controller to target position ---
+                # motion_controller.move_to(target_x)
+                # time.sleep(SWEEP_STEP_DELAY)   # wait for settle
+
+                x, flow, pressure = self.read_all_channels()
+                y = pressure if mode in _PRESSURE_MODES else flow   # ai2 pressure / ai1 flow
+                data_queue.put((test_id, float(x), float(y), float(pressure), float(flow)))
+
+            print(f"[Hardware] Sweep for {mode} complete.")
+
+        thread = threading.Thread(target=_sweep_task, daemon=True)
+        thread.start()
+        return thread

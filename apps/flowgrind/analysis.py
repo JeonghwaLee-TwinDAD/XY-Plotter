@@ -17,7 +17,7 @@ import numpy as np
 from matplotlib.path import Path
 from scipy.interpolate import interp1d
 
-from config import (
+from .config import (
     FLOW_LIMIT,
     LAB_DISPLACEMENT_MAX,
     LAB_DISPLACEMENT_MIN,

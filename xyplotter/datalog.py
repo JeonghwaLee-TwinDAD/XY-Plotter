@@ -1,11 +1,13 @@
 """
-datalogger.py
--------------
-DataLogger — writes acquired test data to timestamped CSV files.
-ResultsLog — appends each test's measured values and PASS/FAIL to results.csv.
+xyplotter/datalog.py
+--------------------
+DataLogger — writes a run's raw XY curves to one timestamped CSV.
+ResultsLog — appends each test's measured values and PASS/FAIL to a
+results.csv in long format (one row per measured value), with the rows an
+application defines for its tests.
 
-Isolated from TPI and FlowGrindPlotter so it can be unit-tested independently
-and swapped for a database writer without touching test logic.
+Isolated from the test program and the plotter so it can be unit-tested
+independently and swapped for a database writer without touching test logic.
 """
 
 from __future__ import annotations
@@ -16,23 +18,10 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
-
-from config import (
-    DATALOG_IDS,
-    DATALOG_ID_NAMES,
-    DATALOG_PATH,
-    LAB_DISPLACEMENT_MAX,
-    LAB_DISPLACEMENT_MIN,
-    LEAKAGE_MAX,
-    NO_LOAD_DRIFT_MAX,
-    NO_LOAD_DRIFT_MIN,
-    PRESSURE_GAIN_MIN,
-    RESULTS_FILE_NAME,
-)
 
 TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"      # results.csv timestamp column
 
@@ -41,7 +30,15 @@ _LOG_NAME = re.compile(r"^(?P<part>[^_]+)_(?P<serial>.*)_(?P<stamp>\d{8}_\d{6})\
 
 
 class DataLogger:
-    """Export raw XY series to a timestamped CSV datalog."""
+    """Export raw XY series to a timestamped CSV datalog in *log_dir*.
+
+    *column_names* maps series ID → column name stem, in column order: each
+    series becomes the columns ``{name}_X`` and ``{name}_Y``.  Keep that
+    order stable — older logs are read by column position elsewhere."""
+
+    def __init__(self, log_dir: str, column_names: Dict[int, str]) -> None:
+        self.log_dir = log_dir
+        self.column_names = dict(column_names)
 
     @staticmethod
     def file_name(part_number: str, serial_number: str) -> str:
@@ -59,9 +56,9 @@ class DataLogger:
         Collate the logged series, pad to equal length, write CSV.
 
         Args:
-            series_data:   {test_id: {"X": [...], "Y": [...]}}, e.g. FlowGrindPlotter.series_data.
+            series_data:   {series_id: {"X": [...], "Y": [...]}}, e.g. XYPlotter.series_data.
             part_number:   e.g. ``"28010712-105"``.
-            serial_number: operator-entered serial; used in filename.
+            serial_number: the run's serial number; used in the file name.
             file_name:     file name to write (the run_id its results were logged
                            under); default: DataLogger.file_name() for now.
 
@@ -71,13 +68,12 @@ class DataLogger:
         columns: Dict[str, list] = {}
         max_len = 0
 
-        for raw_key in DATALOG_IDS:
+        for raw_key, name in self.column_names.items():
             # Accept both int and str keys (belt-and-suspenders)
             entry = series_data.get(raw_key) or series_data.get(str(raw_key))
             if not entry:
                 continue
 
-            name = DATALOG_ID_NAMES[raw_key]
             x_data = list(entry["X"])
             y_data = list(entry["Y"])
 
@@ -96,9 +92,9 @@ class DataLogger:
                 data.extend([np.nan] * deficit)
 
         df = pd.DataFrame(columns)
-        os.makedirs(DATALOG_PATH, exist_ok=True)
+        os.makedirs(self.log_dir, exist_ok=True)
         filename  = file_name or self.file_name(part_number, serial_number)
-        filepath  = os.path.join(DATALOG_PATH, filename)
+        filepath  = os.path.join(self.log_dir, filename)
         df.to_csv(filepath, index=False)
         print(f"[DataLogger] Saved -> {filepath}")
         return filepath
@@ -121,9 +117,9 @@ def load_raw_log(path: str) -> Dict[str, np.ndarray]:
     """
     The curves in one raw log: {mode: (N, 2) array of (x, y)}.
 
-    Rows where x or y is missing are dropped (as FlowGrindPlotter.get_series_xy
+    Rows where x or y is missing are dropped (as XYPlotter.get_series_xy
     does), and modes with no data left are omitted, so logs written before a
-    test was added to DATALOG_IDS still load.  Values are parsed round-trip
+    test was added to the log's columns still load.  Values are parsed round-trip
     exact, so analysis on them matches the app's.
 
     Raises pandas.errors.EmptyDataError for a 0-byte file, and OSError or
@@ -156,14 +152,6 @@ RESULT_COLUMNS: Tuple[str, ...] = (
     "simulated", "source",
 )
 
-# Test names in results.csv, in display order.  The dashboard groups by these,
-# so keep them stable.
-RESULT_TESTS: Tuple[str, ...] = (
-    "3-Way C1", "3-Way C2", "4-Way", "No Load Max", "No Load Min", "PG", "Leak",
-)
-_LAP_TESTS = {"3way-C1": "3-Way C1", "3way-C2": "3-Way C2"}
-
-
 @dataclass(frozen=True)
 class RunInfo:
     """What every results.csv row of one run shares."""
@@ -175,7 +163,7 @@ class RunInfo:
     source: str = "app"             # "app" or "recomputed"
 
 
-def _cell(value) -> str:
+def cell(value) -> str:
     """results.csv text for a value: "" for None, True/False, floats exact."""
     if value is None:
         return ""
@@ -186,45 +174,24 @@ def _cell(value) -> str:
     return str(value)
 
 
-def result_rows(mode: str, result, run: RunInfo, timestamp: str) -> List[Dict[str, str]]:
-    """
-    results.csv rows for one test's analysis result (an analysis.py result
-    object): one row per measured value, with the limits from config.py and
-    the PASS/FAIL the app decided.  *mode* is the TEST_SEQUENCE mode.
-    """
-    # (test, value, unit, lower limit, upper limit, passed)
-    if mode in _LAP_TESTS:
-        # No limit yet.  A lap that could not be measured is logged without a
-        # value, as the results box shows "not measured".
-        values = [(_LAP_TESTS[mode], result.lap_inch if result.measured else None, "in", None, None, None)]
-    elif mode == "4wayLap":
-        values = [("4-Way", result.distance, "in", LAB_DISPLACEMENT_MIN, LAB_DISPLACEMENT_MAX, result.passed)]
-    elif mode == "NoLoad":
-        values = [
-            ("No Load Max", result.max_pressure, "psi", None, NO_LOAD_DRIFT_MAX, result.max_passed),
-            ("No Load Min", result.min_pressure, "psi", NO_LOAD_DRIFT_MIN, None, result.min_passed),
-        ]
-    elif mode == "PG":
-        # The results box shows |slope_psi_per_thou|.  The app passes when
-        # |slope| >= PRESSURE_GAIN_MIN, comparing the slope *before* it is
-        # divided by 1000 — so in the unit of this value the limit is
-        # PRESSURE_GAIN_MIN / 1000.
-        values = [("PG", abs(result.slope_psi_per_thou), "psi/thou", PRESSURE_GAIN_MIN / 1000, None, result.passed)]
-    elif mode == "Leak":
-        values = [("Leak", result.max_leak, "gpm", None, LEAKAGE_MAX, result.passed)]
-    else:
-        raise ValueError(f"no results.csv rows defined for test mode {mode!r}")
-
+def make_rows(run: RunInfo, timestamp: str, values: Iterable[Tuple]) -> List[Dict[str, str]]:
+    """results.csv rows for *values*: (test, value, unit, lower limit, upper
+    limit, passed) tuples, None for "none" — one row each."""
     return [
         {
             "run_id": run.run_id, "timestamp": timestamp,
             "part_number": run.part_number, "serial_number": run.serial_number,
-            "test_stand": run.test_stand, "test": test, "value": _cell(value), "unit": unit,
-            "lower_limit": _cell(lower), "upper_limit": _cell(upper), "passed": _cell(passed),
-            "simulated": _cell(run.simulated), "source": run.source,
+            "test_stand": run.test_stand, "test": test, "value": cell(value), "unit": unit,
+            "lower_limit": cell(lower), "upper_limit": cell(upper), "passed": cell(passed),
+            "simulated": cell(run.simulated), "source": run.source,
         }
         for test, value, unit, lower, upper, passed in values
     ]
+
+
+# rows_for(mode, result, run, timestamp) -> rows: an application's results.csv
+# rows for one finished test (see make_rows).
+RowsFor = Callable[[str, object, RunInfo, str], List[Dict[str, str]]]
 
 
 def append_result_rows(path: str, rows: Iterable[Dict[str, str]]) -> None:
@@ -258,19 +225,21 @@ def load_results(path: str) -> List[Dict[str, str]]:
 
 class ResultsLog:
     """
-    Appends each finished test's results to results.csv.
+    Appends each finished test's results to results.csv at *path*, with the
+    rows *rows_for* gives for it.
 
     A row that can't be written (the file is open in Excel, say) is kept and
     written with the next test's rows, or by flush() when the run ends.
     """
 
-    def __init__(self, path: Optional[str] = None) -> None:
-        self.path = path or os.path.join(DATALOG_PATH, RESULTS_FILE_NAME)
+    def __init__(self, path: str, rows_for: RowsFor) -> None:
+        self.path = path
+        self._rows_for = rows_for
         self._pending: List[Dict[str, str]] = []
 
     def append(self, mode: str, result, run: RunInfo) -> None:
         """Log one test's analysis *result* for *run*, timestamped now."""
-        self._pending.extend(result_rows(mode, result, run, time.strftime(TIMESTAMP_FORMAT)))
+        self._pending.extend(self._rows_for(mode, result, run, time.strftime(TIMESTAMP_FORMAT)))
         self.flush()
 
     def flush(self) -> bool:

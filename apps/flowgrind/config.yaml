@@ -1,20 +1,23 @@
 # Flow Grind configuration — the only place the app's settings live.
 #
-# config.py has no values of its own: it loads every setting below at
-# startup.  Every key is required; a missing key, an unknown key or a value
-# of the wrong type stops the app with a list of the problems (a typo must
-# never silently change a limit).  Each key is the lower-case name of the
-# constant the code uses (limits.leakage_max → config.LEAKAGE_MAX).
+# apps/flowgrind/config.py has no values of its own: it loads every setting
+# below at startup (with xyplotter.config).  Every key is required; a missing
+# key, an unknown key or a value of the wrong type stops the app with a list
+# of the problems (a typo must never silently change a limit).  Each key is
+# the lower-case name of the constant the code uses
+# (limits.leakage_max → config.LEAKAGE_MAX).  The daq: section is read by the
+# framework's DAQ reader; the rest is Flow Grind's.
 #
 # Where it is read from, first found wins:
 #   1. the file named by the FLOW_GRIND_CONFIG environment variable
 #   2. config.yaml next to the exe (PyInstaller build)
-#   3. config.yaml next to config.py
+#   3. this file, apps/flowgrind/config.yaml
 #   4. config.yaml bundled in the exe
+# sim_file paths are relative to apps/flowgrind/.
 
 hardware:
   simulation: false          # true → no DAQ task at all (idle indicators read zeros)
-  simulate_sweeps: true      # true → test sweeps replay FG Sim Files/*.csv
+  simulate_sweeps: true      # true → test sweeps replay sim/*.csv
   supply_pressure: 3000.0    # psi
   stroke: 10.0               # sweep half-range; x half-range of the plot
   flow_limit: 10.0           # gpm; lap fit-band scale and flow half-range of the plot
@@ -78,11 +81,11 @@ lap:
 # title, sim_file and label can be edited freely.
 tests:
   test_sequence:
-    - {id: 0, mode: 3way-C1, title: "Flow Grind - 3way Lap",      sim_file: "FG Sim Files/3way_AB.csv", label: "3-Way C1"}
-    - {id: 1, mode: 3way-C2, title: "Flow Grind - 3way Lap",      sim_file: "FG Sim Files/3way_CD.csv", label: "3-Way C2"}
-    - {id: 2, mode: 4wayLap, title: "Flow Grind - 4way Lap",      sim_file: "FG Sim Files/4way_AB.csv", label: "4-Way"}
-    - {id: 3, mode: NoLoad,  title: "Flow Grind - No Load Drift", sim_file: "FG Sim Files/NoLoad.csv",  label: "No Load"}
-    - {id: 4, mode: PG,      title: "Flow Grind - Pressure Gain", sim_file: "FG Sim Files/PG.csv",      label: "PG"}
-    - {id: 5, mode: Leak,    title: "Flow Grind - Leakage",       sim_file: "FG Sim Files/Leak.csv",    label: "Leak"}
+    - {id: 0, mode: 3way-C1, title: "Flow Grind - 3way Lap",      sim_file: "sim/3way_AB.csv", label: "3-Way C1"}
+    - {id: 1, mode: 3way-C2, title: "Flow Grind - 3way Lap",      sim_file: "sim/3way_CD.csv", label: "3-Way C2"}
+    - {id: 2, mode: 4wayLap, title: "Flow Grind - 4way Lap",      sim_file: "sim/4way_AB.csv", label: "4-Way"}
+    - {id: 3, mode: NoLoad,  title: "Flow Grind - No Load Drift", sim_file: "sim/NoLoad.csv",  label: "No Load"}
+    - {id: 4, mode: PG,      title: "Flow Grind - Pressure Gain", sim_file: "sim/PG.csv",      label: "PG"}
+    - {id: 5, mode: Leak,    title: "Flow Grind - Leakage",       sim_file: "sim/Leak.csv",    label: "Leak"}
   window_1_ids: [0, 1]        # "3-Way Lap" selector group
   window_2_ids: [2, 3, 4, 5]  # "All Sequence" selector group

@@ -1,42 +1,62 @@
-Flow Grind
+XY Plotter
 ==========
 
 Overview
 --------
-Test-stand application for flow-grinding spool valves. It sweeps the spool
+A framework for XY-plotter test stands (xyplotter/), and the applications
+built on it (apps/). Flow Grind is the first application.
+
+Flow Grind is the test-stand application for flow-grinding spool valves. It sweeps the spool
 with an NI-DAQmx device (PXIe-4300), plots flow and pressure against spool
 position live, runs the flow-grind tests (3-way and 4-way lap, no-load drift,
 pressure gain, leakage), annotates the results on the plot, and logs each run
 to CSV.
 
-Key files
----------
-- main.py — entry point: asks for the serial number, starts the test program,
+Layout
+------
+xyplotter/ — the framework; it knows nothing about a particular test:
+- plotter.py — XYPlotter, the live plot window: X against two Y axes, indicator
+  cards, Start/Zero/settings buttons, hardware status lamp, display shifts and
+  automatic label placement. PlotSpec/AxisSpec say what the axes are.
+- program.py — TestProgram, the test orchestrator an application subclasses:
+  selector groups, the startup → preUUT → execute → postUUT lifecycle,
+  acquisition, results box and logging. Also the Hardware protocol.
+- daq.py — AnalogInput (NI-DAQmx continuous task) and sim-file helpers.
+- datalog.py — DataLogger: writes each run's raw curves to a timestamped CSV;
+  ResultsLog: appends each test's values, limits and PASS/FAIL to results.csv.
+- config.py — strict YAML config loader, checked against an app's schema.
+- settings_ui.py — settings menu, config.yaml editor and docked chart windows.
+
+apps/flowgrind/ — the Flow Grind application:
+- app.py — entry point: sets the serial number, starts the test program,
   releases the hardware on exit.
-- tpi.py — TPI, the test program interface: test sequence, cycle menu, analysis
-  calls, annotations and the results box.
-- plotter.py — FlowGrindPlotter, the live plot window: indicator cards, Run/Zero
-  buttons, hardware status lamp, display shifts and automatic label placement.
+- program.py — FlowGrindProgram: the plot's axes, selector groups, and each
+  test's analysis calls and annotations.
 - analysis.py — analysis for each test (lap chart method, no-load drift,
   pressure gain, leakage).
-- hardware.py — HardwareInterface: NI-DAQmx acquisition and simulated sweeps.
-- datalogger.py — DataLogger: writes each run's raw curves to a timestamped CSV;
-  ResultsLog: appends each test's values, limits and PASS/FAIL to results.csv.
+- hardware.py — HardwareInterface: the stand's DAQ channels, sweep profiles and
+  simulated sweeps.
+- results.py — what each test writes to results.csv.
+- profile.py — the Test Profile chart (spool position vs. time).
+- config.yaml / config.py — every setting, and the schema it is checked against.
 - backfill.py — adds results.csv rows for raw logs written before results were
   logged, recomputed with the same analysis.
 - dashboard.py — builds dashboard.html (from dashboard_template.html): yield,
   fails by test, trends and distributions against the limits, and each run's
   curves. One offline file with the data embedded.
-- config.py — test sequence, limits, DAQ channels and simulation switches.
-- FG Sim Files/ — recorded sweeps replayed when SIMULATE_SWEEPS is on.
-- documents/ — reference patents, articles, validation reports and the original
-  program the app was refactored from.
+- sim/ — recorded sweeps replayed when simulate_sweeps is on.
+
+main.py, backfill.py and dashboard.py at the top level start the Flow Grind
+versions, so the old commands still work.
+
+documents/ — reference patents, articles, validation reports and the original
+program the app was refactored from.
 
 Requirements
 ------------
 - Python 3.10+ (environment.yml uses 3.14)
 - numpy, matplotlib, PyQt6 (Qt window; without PyQt6 matplotlib falls back to Tk)
-- scipy (analysis) and pandas (logging)
+- scipy (analysis), pandas (logging) and PyYAML (configuration)
 - nidaqmx 1.5+ (needed even when fully simulated) and the NI-DAQmx driver for
   live acquisition
 
@@ -53,15 +73,18 @@ conda env update -f environment.yml
 Without conda:
 
 python -m venv .venv
-.venv\Scripts\python -m pip install numpy matplotlib PyQt6 scipy pandas nidaqmx
+.venv\Scripts\python -m pip install numpy matplotlib PyQt6 scipy pandas pyyaml nidaqmx
 
 Run
 ---
 With the environment active:
 
-python main.py
+python main.py                  (or: python -m apps.flowgrind)
 
-Enter the serial number, choose a test in the selector, then press Run (F8).
+The serial number is generated (set auto_serial_number: false in
+apps/flowgrind/config.yaml to type it in). Choose a test in the selector, then
+press Start (F8). The gear button opens the settings menu: Configuration (edit
+config.yaml; changes apply on the next start) and Test Profile.
 
 Results and dashboard
 ---------------------

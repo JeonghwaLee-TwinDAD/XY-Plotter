@@ -1,12 +1,16 @@
 """
-plotter.py
-----------
-FlowGrindPlotter — the Flow Grind test stand's live XY plotting window,
-thread-safe and built on a matplotlib GUI timer.
+xyplotter/plotter.py
+--------------------
+XYPlotter — a live XY plotting window for test stands, thread-safe and
+built on a matplotlib GUI timer.  One X axis and two Y axes: the left
+(primary) axis and the right one (a twin).  What the axes and readout cards
+show, their ranges and guides come from a PlotSpec the application passes.
 
 Threading model (mirrors a LabVIEW QMH + Producer/Consumer):
-  • Producer  — any thread (e.g. HardwareInterface.sweep_spool) pushes
-    (series_id, x, y, flow, pressure) tuples onto ``data_queue``.
+  • Producer  — any thread (e.g. an application's sweep thread) pushes
+    (series_id, x, y, left, right) tuples onto ``data_queue``: x and y are
+    the plotted point, left and right the readings for the left- and
+    right-axis readout cards (NaN: not measured).
   • Consumer  — ``_update_plot`` runs on the GUI thread on every timer
     tick: it drains ``data_queue``, updates the series and live readouts,
     polls ``idle_reader`` while no sweep is running, and redraws the canvas
@@ -14,15 +18,17 @@ Threading model (mirrors a LabVIEW QMH + Producer/Consumer):
   • Command loop — a daemon thread services ``event_queue`` like a QMH
     message handler ("START" drops stale samples, "EXIT" ends the loop).
 
-This module knows nothing about valve modes, pass/fail criteria, or part
-numbers.  All test-specific logic lives in TPI (tpi.py).
+This module knows nothing about test modes, pass/fail criteria, or part
+numbers.  All test-specific logic lives in the application (see
+xyplotter.program.TestProgram).
 
 Module layout:
   1. Theme palette and global rcParams
   2. Widget styling (buttons, indicator cards)
   3. Pixel-pinned layout (widgets keep a fixed pixel size across resizes)
   4. Toolbar add-ons (status lamp, plot-loop timing)
-  5. FlowGrindPlotter
+  5. PlotSpec / AxisSpec (what the application wants shown)
+  6. XYPlotter
 """
 
 from __future__ import annotations
@@ -30,6 +36,7 @@ from __future__ import annotations
 import queue
 import threading
 import time
+from dataclasses import dataclass, field
 from typing import Callable, Dict, List, NamedTuple, Optional, Protocol, Sequence, Tuple
 
 import matplotlib as mpl
@@ -42,8 +49,6 @@ from matplotlib.text import Text
 from matplotlib.ticker import FixedLocator
 from matplotlib.transforms import Bbox
 from matplotlib.widgets import Button
-
-from config import AUTOSCALE, FLOW_LIMIT, LAP_FIT_BAND, STROKE, SUPPLY_PRESSURE
 
 # ===========================================================================
 # 1. Theme palette
@@ -384,15 +389,42 @@ def _add_toolbar_label(toolbar, color: str = INK):
 
 
 # ===========================================================================
-# 5. FlowGrindPlotter
+# 5. PlotSpec / AxisSpec
 # ===========================================================================
-# Series IDs routed to the primary (pressure) axis rather than the flow axis.
-# Override by passing pressure_series_ids to FlowGrindPlotter.__init__().
-_DEFAULT_PRESSURE_IDS: frozenset = frozenset({3, 4})
+@dataclass(frozen=True)
+class AxisSpec:
+    """One axis and its readout card."""
+    name: str               # axis title, e.g. "Spool Position" (shown as "Spool Position (in)")
+    unit: str               # e.g. "in"
+    half_range: float       # the axis view is ±half_range (fixed, or the empty plot's view with autoscale)
+    card: str               # readout card caption, e.g. "Spool Pos."
+    fmt: str = "{:.3f}"     # readout format
+    color: str = "#0F1620"  # readout value color
 
-_WINDOW_TITLE = "Flow Grind"
+    @property
+    def label(self) -> str:
+        return f"{self.name} ({self.unit})" if self.unit else self.name
 
-# Status lamp states (see FlowGrindPlotter.set_daq_status).
+
+@dataclass(frozen=True)
+class PlotSpec:
+    """What an application's XY plot shows."""
+    title: str                              # window title before a test sets one
+    x: AxisSpec
+    left: AxisSpec                          # primary Y axis (ax)
+    right: AxisSpec                         # secondary Y axis (right_ax, a twin of ax)
+    left_series_ids: frozenset = frozenset()   # series drawn on the left axis; the rest on the right
+    autoscale: bool = False                 # fit the axes to the data, or keep ±half_range
+    right_guides: Tuple[float, ...] = ()    # dashed guide levels on the right axis (minor gridlines)
+    quadrant_labels: Dict[str, Tuple[float, float]] = field(default_factory=dict)  # text -> axes fraction
+    header_marker: str = ""                 # clear() keeps the results box up to the line holding this
+    zero_button: bool = True                # "Zero" button after the X card (display only)
+
+
+# ===========================================================================
+# 6. XYPlotter
+# ===========================================================================
+# Status lamp states (see XYPlotter.set_daq_status).
 _LAMP_COLORS: Dict[str, str] = {
     "Acquiring":   BLUE,
     "DAQ Ready":   GREEN,
@@ -400,19 +432,11 @@ _LAMP_COLORS: Dict[str, str] = {
     "Standby":     GREY,
 }
 
-# Live indicators: (key, caption, unit, value color), shown as cards in the
-# row above the graph: Spool Pos., its Zero button, then Pressure and Flow.
-_INDICATORS: Tuple[Tuple[str, str, str, str], ...] = (
-    ("spool",    "Spool Pos.", "in",  INK),
-    ("pressure", "Pressure",   "psi", RED),
-    ("flow",     "Flow",       "gpm", BLUE),
-)
-
 # Widget row above the graph, in pixels.
 _ROW_GAP_PX   = 8      # gap between the graph's top edge and the widget row
-_CARD_W_PX    = 160    # Spool Pos. card
-_READING_CARD_W_PX = 145   # Pressure / Flow cards (row still clears the test selector at 1000 px)
-_ZERO_W_PX    = 50     # Zero button next to the Spool Pos. card
+_CARD_W_PX    = 160    # X card
+_READING_CARD_W_PX = 145   # left / right reading cards (row still clears the test selector at 1000 px)
+_ZERO_W_PX    = 50     # Zero button next to the X card
 _CARD_H_PX    = 34
 _CARD_GAP_PX  = 10     # horizontal gap between cards
 _SETTINGS_W_PX     = 40    # settings (gear) button, right of Start; row height (_CARD_H_PX)
@@ -427,7 +451,7 @@ _DRAW_HEADROOM = 1.5
 # each refresh costs a full redraw, and 2 Hz is easy to read.
 _IDLE_READ_S = 0.5
 
-# Annotation placement (see FlowGrindPlotter.arrange_annotations).
+# Annotation placement (see XYPlotter.arrange_annotations).
 _LABEL_GAP_PX = 6      # minimum clearance between a label and other text
 _DATA_PAD_PX  = 6      # data within this distance of a label counts as covered (allows for marker size / line width)
 _MIN_ARROW_PX = 20     # keep at least this gap between a label and its point
@@ -440,12 +464,12 @@ _FLIP_HA = {"left": "right", "right": "left"}
 _FLIP_VA = {"top": "bottom", "bottom": "top"}
 
 SeriesKey = int | str          # raw int for live data; str for overlay artists
-DataPoint = Tuple[SeriesKey, float, float, float, float]   # id, x, y, flow, pressure
+DataPoint = Tuple[SeriesKey, float, float, float, float]   # id, x, y, left reading, right reading
 LabelLayout = Tuple[Tuple[float, float], str, str]         # (xyann offset in points, ha, va)
 
 
 class _LabelCandidate(NamedTuple):
-    """One scored label position (see FlowGrindPlotter._place_label)."""
+    """One scored label position (see XYPlotter._place_label)."""
     tier:    int        # 0 clean + original direction, 1 clean, 2 original direction + no clash, 3 other
     clashes: int        # leaves the plot (1) + overlapped text boxes
     covered: int        # plotted points / line samples under the label
@@ -484,39 +508,36 @@ def _empty_series() -> Dict[str, list]:
     return {"X": [], "Y": []}
 
 
-def _keep_header(text: str) -> str:
-    """Return *text* up to and including its "Supply Press:" line (all of it
-    when there is none), newline-terminated."""
+def _keep_header(text: str, marker: str) -> str:
+    """Return *text* up to and including its first line holding *marker*
+    (all of it when there is none, or no marker), newline-terminated."""
     kept: List[str] = []
     for line in text.split("\n"):
         kept.append(line)
-        if "Supply Press:" in line:
+        if marker and marker in line:
             break
     return "\n".join(kept) + "\n"
 
 
-class FlowGrindPlotter:
+class XYPlotter:
     """Live XY plotter with a QMH-style background command loop."""
 
     # ------------------------------------------------------------------
     # Construction
     # ------------------------------------------------------------------
 
-    def __init__(
-        self,
-        update_interval: int = 10,
-        pressure_series_ids: frozenset = _DEFAULT_PRESSURE_IDS,
-    ) -> None:
+    def __init__(self, spec: PlotSpec, update_interval: int = 10) -> None:
         """
         Args:
-            update_interval:     GUI timer interval in milliseconds (how often
-                                 queued data is taken in; redraws are paced
-                                 separately — see _redraw_if_needed).
-            pressure_series_ids: Series IDs that belong on the primary pressure
-                                 axis.  All other integer IDs go to flow_ax.
+            spec:            what the plot shows: axes, readout cards, ranges,
+                             guides, and which series use the left axis.
+            update_interval: GUI timer interval in milliseconds (how often
+                             queued data is taken in; redraws are paced
+                             separately — see _redraw_if_needed).
         """
+        self.spec = spec
         self._interval = update_interval
-        self._pressure_ids = pressure_series_ids
+        self._left_ids = frozenset(spec.left_series_ids)
 
         self._init_state()
         self._build_figure()
@@ -541,12 +562,12 @@ class FlowGrindPlotter:
         self._last_draw: float = 0.0          # perf_counter() of the last redraw
         self._draw_cost: float = 0.0          # seconds the last redraw took
         self._last_idle_read: float = 0.0     # perf_counter() of the last idle DAQ read
-        self._base_window_title: str = _WINDOW_TITLE
+        self._base_window_title: str = self.spec.title
         self._part_info: str = ""             # "P/N: … | S/N: …", shown in the window title
         self._last_timestamp: str = ""
 
-        # Host hooks (all optional; set by e.g. TPI):
-        # idle_reader() -> (x, flow, pressure) is polled every frame while no
+        # Host hooks (all optional; set by e.g. TestProgram):
+        # idle_reader() -> (x, left, right) is polled every frame while no
         # sweep is running, so the indicators show live sensor values between
         # tests instead of "--".
         self.idle_reader: Optional[Callable[[], Tuple[float, float, float]]] = None
@@ -557,7 +578,7 @@ class FlowGrindPlotter:
         # "PXI_4300 not connected · sweeps replay simulation files".
         self.hardware_detail: Optional[Callable[[], str]] = None
         # series_labels[series_id] names the test a series belongs to; it
-        # tags readings on the Pressure/Flow cards (e.g. "PG", "Leak").
+        # tags readings on the left/right cards (e.g. "PG", "Leak").
         self.series_labels: Dict[SeriesKey, str] = {}
         # on_settings() runs when the settings (gear) button is clicked.
         self.on_settings: Optional[Callable[[], None]] = None
@@ -610,46 +631,44 @@ class FlowGrindPlotter:
         self.fig.canvas.mpl_connect("resize_event", self._on_resize)
 
     def _build_axes(self) -> None:
-        """Pressure axis (left), flow axis (right), quadrant labels,
-        reference lines, and the live-point markers.
+        """Left (primary) axis, right axis, quadrant labels, guides, and the
+        live-point markers.
 
-        With config.AUTOSCALE, every axis autoscales to what is drawn (see
-        _autoscale) and the config ranges (±STROKE, ±SUPPLY_PRESSURE,
-        ±FLOW_LIMIT) are only the view of the empty plot until the first
-        samples arrive.  Without it, the config ranges are fixed."""
+        With spec.autoscale, every axis autoscales to what is drawn (see
+        _autoscale) and the spec ranges (±half_range) are only the view of
+        the empty plot until the first samples arrive.  Without it, the spec
+        ranges are fixed."""
+        spec = self.spec
         ax = self.ax
-        ax.set_xlabel("Spool Position (in)")
-        ax.set_ylabel("Pressure (psi)")
+        ax.set_xlabel(spec.x.label)
+        ax.set_ylabel(spec.left.label)
 
-        self.flow_ax: Axes = ax.twinx()
-        self.flow_ax.set_ylabel("Flow (gpm)")
-        self.flow_ax.grid(False)
+        self.right_ax: Axes = ax.twinx()
+        self.right_ax.set_ylabel(spec.right.label)
+        self.right_ax.grid(False)
         self._show_default_view()
 
-        # Lap fit-band guides at ±LAP_FIT_BAND fractions of FLOW_LIMIT, drawn
-        # as minor gridlines rather than lines: an axhline counts toward the
-        # data limits and would hold the autoscaled flow axis open.
-        # A guide outside the view is simply not drawn.
-        self.flow_ax.yaxis.set_minor_locator(
-            FixedLocator([sign * FLOW_LIMIT * frac for frac in LAP_FIT_BAND for sign in (1, -1)]))
-        self.flow_ax.yaxis.remove_overlapping_locs = False   # keep a guide that lands on a major tick
-        self.flow_ax.tick_params(axis="y", which="minor", length=0)
-        self.flow_ax.grid(True, axis="y", which="minor", color=GRID, linestyle="--", linewidth=1)
+        # Guides on the right axis, drawn as minor gridlines rather than
+        # lines: an axhline counts toward the data limits and would hold the
+        # autoscaled axis open.  A guide outside the view is simply not drawn.
+        self.right_ax.yaxis.set_minor_locator(FixedLocator(list(spec.right_guides)))
+        self.right_ax.yaxis.remove_overlapping_locs = False   # keep a guide that lands on a major tick
+        self.right_ax.tick_params(axis="y", which="minor", length=0)
+        self.right_ax.grid(True, axis="y", which="minor", color=GRID, linestyle="--", linewidth=1)
 
         # Disable the toolbar's "x=... y=..." cursor readout — the indicators
         # and live markers cover that need.
         ax.format_coord = lambda x, y: ""
-        self.flow_ax.format_coord = lambda x, y: ""
+        self.right_ax.format_coord = lambda x, y: ""
 
-        for label, (x, y) in {"D": (0.95, 0.9), "B": (0.05, 0.9),
-                               "A": (0.95, 0.1), "C": (0.05, 0.1)}.items():
+        for label, (x, y) in spec.quadrant_labels.items():
             ax.annotate(label, xy=(x, y), xycoords="axes fraction",
                         fontsize=14, fontweight="bold", color=GREY,
                         ha="center", va="center")
 
         # Live tracking dots for the newest sample of the active sweep
         self.live_point_ax, = ax.plot([], [], marker="o", color=RED, markersize=5, zorder=10)
-        self.live_point_flow, = self.flow_ax.plot([], [], marker="o", color=RED, markersize=5, zorder=10)
+        self.live_point_right, = self.right_ax.plot([], [], marker="o", color=RED, markersize=5, zorder=10)
 
     def _build_header(self) -> None:
         """Result text box and plot-loop timing readout.  (P/N and S/N are
@@ -683,7 +702,7 @@ class FlowGrindPlotter:
 
     def _build_indicators(self) -> None:
         """Live readouts in the row above the graph, on every backend:
-        [Spool Pos.] [Zero] [Pressure psi] [Flow gpm].  (The settings
+        [X card] [Zero] [left card] [right card].  (The settings
         button sits right of Start: see _build_settings_button.)
 
         Cards are anchored a fixed gap above the graph's top edge (not the
@@ -693,10 +712,11 @@ class FlowGrindPlotter:
         self._indicator_tags: Dict[str, Text] = {}       # source tag per card
 
         x_offset = 0
-        for key, label, unit, color in _INDICATORS:
-            width = _CARD_W_PX if key == "spool" else _READING_CARD_W_PX
+        spec = self.spec
+        for key, axis in (("x", spec.x), ("left", spec.left), ("right", spec.right)):
+            width = _CARD_W_PX if key == "x" else _READING_CARD_W_PX
             card_ax, value_text, tag_text = _draw_indicator_card(
-                self.fig, [0.1, 0.9, 0.1, 0.05], label, unit, color
+                self.fig, [0.1, 0.9, 0.1, 0.05], axis.card, axis.unit, axis.color
             )
             _pin_axes_above_left(
                 self.fig, card_ax, self.ax, width_px=width, height_px=_CARD_H_PX,
@@ -706,11 +726,11 @@ class FlowGrindPlotter:
             self._indicator_tags[key] = tag_text
             x_offset += width + _CARD_GAP_PX
 
-            if key == "spool":            # Zero button right after the Spool Pos. card
+            if key == "x" and spec.zero_button:    # Zero button right after the X card
                 ax_zero = self.fig.add_axes([0.1, 0.9, 0.05, 0.05])
-                self.btn_zero_spool = Button(ax_zero, "Zero")
-                self.btn_zero_spool.on_clicked(self._zero_spool_pos)
-                style_button(self.btn_zero_spool, fill=PANEL_2, text_color=INK,
+                self.btn_zero_x = Button(ax_zero, "Zero")
+                self.btn_zero_x.on_clicked(self._zero_x)
+                style_button(self.btn_zero_x, fill=PANEL_2, text_color=INK,
                              bold=False, fontsize=8)
                 _pin_axes_above_left(
                     self.fig, ax_zero, self.ax, width_px=_ZERO_W_PX, height_px=_CARD_H_PX,
@@ -757,9 +777,9 @@ class FlowGrindPlotter:
         _pin_axes_top_right(self.fig, ax_run, width_px=90, height_px=26, right_px=20, top_px=15)
 
     @property
-    def pressure_ids(self) -> frozenset:
-        """Series IDs routed to the pressure axis rather than the flow axis."""
-        return self._pressure_ids
+    def left_series_ids(self) -> frozenset:
+        """Series IDs drawn on the left axis rather than the right one."""
+        return self._left_ids
 
     @property
     def stop_event(self) -> threading.Event:
@@ -861,13 +881,13 @@ class FlowGrindPlotter:
         newest: Optional[DataPoint] = None
         while True:
             try:
-                series_id, x, y, flow, pressure = self.data_queue.get_nowait()
+                series_id, x, y, left, right = self.data_queue.get_nowait()
             except queue.Empty:
                 return newest
             self._ensure_series(series_id)
             self.series_data[series_id]["X"].append(x)
             self.series_data[series_id]["Y"].append(y)
-            newest = (series_id, x, y, flow, pressure)
+            newest = (series_id, x, y, left, right)
 
     def _apply_live_zero(self) -> None:
         """Keep each live-zeroed series drawn with its baseline on 0."""
@@ -877,20 +897,20 @@ class FlowGrindPlotter:
                 self._set_offset(series_id, 0.0, -base)
 
     def _show_live_sample(self, series_id: SeriesKey, x: float, y: float,
-                          flow: float, pressure: float) -> None:
+                          left: float, right: float) -> None:
         """Move the live marker to the newest sample (where it is drawn,
         including any display shift) and update the readouts (measured values).
         A sample without a position or value (NaN: no DAQ reading) is skipped."""
         if not (x == x and y == y):
             return
         dx, dy = self._offset_of(series_id)
-        if series_id in self._pressure_ids:
+        if series_id in self._left_ids:
             self.live_point_ax.set_data([x + dx], [y + dy])
-            self.live_point_flow.set_data([], [])
+            self.live_point_right.set_data([], [])
         else:
-            self.live_point_flow.set_data([x + dx], [y + dy])
+            self.live_point_right.set_data([x + dx], [y + dy])
             self.live_point_ax.set_data([], [])
-        self._show_readings(x, flow, pressure, source=self.series_labels.get(series_id, ""))
+        self._show_readings(x, left, right, source=self.series_labels.get(series_id, ""))
 
     def _poll_idle(self) -> None:
         """Between sweeps: refresh the lamp and, when the DAQ channels are
@@ -917,23 +937,23 @@ class FlowGrindPlotter:
         self._last_idle_read = now
 
         try:
-            x, flow, pressure = self.idle_reader()
+            x, left, right = self.idle_reader()
         except Exception as exc:
             print(f"[Plotter] idle_reader failed, skipping this frame: {exc}")
         else:
-            if x != x and flow != flow and pressure != pressure:
+            if x != x and left != left and right != right:
                 return                    # no reading yet (all NaN): keep the readouts
-            self._show_readings(x, flow, pressure, source="Live")
+            self._show_readings(x, left, right, source="Live")
 
-    def _show_readings(self, x: float, flow: float, pressure: float, source: str = "") -> None:
-        """Write the Spool Pos., Pressure and Flow cards; Pressure and Flow are
-        tagged with *source* (the test, or "Live").  A NaN reading means "not
-        measured": that card keeps its last value and tag."""
+    def _show_readings(self, x: float, left: float, right: float, source: str = "") -> None:
+        """Write the X, left and right cards; left and right are tagged with
+        *source* (the test, or "Live").  A NaN reading means "not measured":
+        that card keeps its last value and tag."""
         if x == x:                        # not NaN
-            self._indicator_values["spool"].set_text(f"{x:.3f}")
-        for key, value, fmt in (("pressure", pressure, "{:.1f}"), ("flow", flow, "{:.3f}")):
+            self._indicator_values["x"].set_text(self.spec.x.fmt.format(x))
+        for key, value, axis in (("left", left, self.spec.left), ("right", right, self.spec.right)):
             if value == value:            # not NaN
-                self._indicator_values[key].set_text(fmt.format(value))
+                self._indicator_values[key].set_text(axis.fmt.format(value))
                 self._indicator_tags[key].set_text(source)
 
     def _refresh_window_title(self, force: bool = False) -> None:
@@ -952,7 +972,7 @@ class FlowGrindPlotter:
         if series_id in self.series_data:
             return
         self.series_data[series_id] = _empty_series()
-        ax = self.ax if series_id in self._pressure_ids else self.flow_ax
+        ax = self.ax if series_id in self._left_ids else self.right_ax
         line, = ax.plot(
             [], [], marker="s", markersize=3, color=GREY,
             linewidth=0, markerfacecolor="white", markeredgecolor=GREY,
@@ -1009,7 +1029,7 @@ class FlowGrindPlotter:
         self.dynamic_annotations.clear()
 
         self._clear_data_queue()
-        self.part_text.set_text(_keep_header(self.part_text.get_text()))
+        self.part_text.set_text(_keep_header(self.part_text.get_text(), self.spec.header_marker))
         self._reset_live_readouts()
         self.fig.canvas.draw_idle()
 
@@ -1113,14 +1133,15 @@ class FlowGrindPlotter:
             line.set_data(entry["X"], entry["Y"])
 
     def _show_default_view(self) -> None:
-        """The config view (±STROKE, ±SUPPLY_PRESSURE, ±FLOW_LIMIT).  With
-        AUTOSCALE, autoscaling is left on so the first samples replace it,
-        and an axis that gets no data in a run keeps this view.  Without it,
-        autoscaling is off and this view stays for the whole run."""
-        self.ax.set_xlim(-STROKE, STROKE, auto=AUTOSCALE)
-        self.ax.set_ylim(-SUPPLY_PRESSURE, SUPPLY_PRESSURE, auto=AUTOSCALE)
-        self.flow_ax.set_ylim(-FLOW_LIMIT, FLOW_LIMIT, auto=AUTOSCALE)
-        for axes in (self.ax, self.flow_ax):
+        """The spec view (±half_range on each axis).  With spec.autoscale,
+        autoscaling is left on so the first samples replace it, and an axis
+        that gets no data in a run keeps this view.  Without it, autoscaling
+        is off and this view stays for the whole run."""
+        spec, auto = self.spec, self.spec.autoscale
+        self.ax.set_xlim(-spec.x.half_range, spec.x.half_range, auto=auto)
+        self.ax.set_ylim(-spec.left.half_range, spec.left.half_range, auto=auto)
+        self.right_ax.set_ylim(-spec.right.half_range, spec.right.half_range, auto=auto)
+        for axes in (self.ax, self.right_ax):
             # Forget cleared curves, or a pending autoscale brings their range back.
             axes.relim()
 
@@ -1130,10 +1151,10 @@ class FlowGrindPlotter:
         An axis with nothing on it keeps its range.  Autoscaling is switched
         back on first, so a toolbar pan or zoom lasts until the plot next
         changes (new samples, overlays or a display shift).  Does nothing
-        when AUTOSCALE is off: the axes keep the config view."""
-        if not AUTOSCALE:
+        when spec.autoscale is off: the axes keep the spec view."""
+        if not self.spec.autoscale:
             return
-        both = (self.ax, self.flow_ax)
+        both = (self.ax, self.right_ax)
         for axes in both:
             axes.relim()             # set_data does not update the data limits
             axes.set_autoscale_on(True)
@@ -1161,7 +1182,7 @@ class FlowGrindPlotter:
             placed = {id(a) for a in self.dynamic_annotations}
             obstacles = [
                 self._text_box_px(t, renderer).padded(_LABEL_GAP_PX)
-                for ax in (self.ax, self.flow_ax) for t in ax.texts
+                for ax in (self.ax, self.right_ax) for t in ax.texts
                 if id(t) not in placed and t.get_visible() and t.get_text().strip()
             ]
             points = self._data_points_px()
@@ -1324,10 +1345,10 @@ class FlowGrindPlotter:
 
     def _clear_live_markers(self) -> None:
         self.live_point_ax.set_data([], [])
-        self.live_point_flow.set_data([], [])
+        self.live_point_right.set_data([], [])
 
     def _reset_live_readouts(self) -> None:
-        """Clear the live-point markers and the Spool/Pressure/Flow readouts."""
+        """Clear the live-point markers and the X/left/right readouts."""
         self._clear_live_markers()
         for value_text in self._indicator_values.values():
             value_text.set_text("--")
@@ -1340,9 +1361,9 @@ class FlowGrindPlotter:
         else:
             self.start()
 
-    def _zero_spool_pos(self, _event) -> None:
-        """Reset the Spool Pos. readout to 0.000 (display only)."""
-        self._indicator_values["spool"].set_text("0.000")
+    def _zero_x(self, _event) -> None:
+        """Reset the X readout to 0 (display only)."""
+        self._indicator_values["x"].set_text(self.spec.x.fmt.format(0.0))
 
     def _on_resize(self, _event) -> None:
         """Label offsets are in points but the data scales with the window,

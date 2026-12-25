@@ -15,7 +15,7 @@ dependencies:
     - matplotlib>=3.10
     - PyQt6>=6.11          # Qt window; without it matplotlib falls back to Tk
     - scipy>=1.17          # analysis.py
-    - pandas>=3.0          # datalogger.py
+    - pandas>=3.0          # xyplotter/datalog.py, apps/flowgrind/backfill.py
     - pyyaml>=6.0          # config.yaml
     - nidaqmx>=1.5        # imported by hardware.py even when fully simulated
     - pyinstaller>=6.20    # exe builds only

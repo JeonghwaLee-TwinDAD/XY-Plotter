@@ -1,20 +1,22 @@
 """
-settings_dialog.py
-------------------
-Settings, opened by the plotter's settings (gear) button.  A click shows a
-small menu under the button with two items, each opening its own modal
-window:
+xyplotter/settings_ui.py
+------------------------
+Settings windows for XY-plotter applications, opened from the plotter's
+settings (gear) button.
 
-  • Configuration… — edit config.yaml as text (comments and layout are
-    kept).  Save checks it with config.parse_yaml_config and writes it only
-    when it is valid; the app reads config.yaml at startup, so changes apply
-    on the next start.
-  • Test Profile… — read-only: pick a test and see its spool position over
-    time: the live sweep's commanded profile and the replay of its sim CSV.
-    Its window docks by its top-right corner to the main XY graph's
-    top-right corner and stays there as the main window moves or resizes.
+  • show_settings_menu — a small menu under the gear; the application gives
+    the items (label, action).
+  • open_config_editor — edit a config.yaml as text (comments and layout are
+    kept).  Save runs the application's check and writes the file only when
+    it is valid; applications read their config at startup, so changes
+    apply on the next start.
+  • open_chart_window — a read-only chart with a picker (e.g. one test per
+    entry); the application draws each entry.
 
-Qt is the app's normal backend; Tk is supported as a fallback.
+All windows are modal and docked to the main window: the editor keeps its
+place relative to it, a chart window pins its top-right corner to a given
+axes' top-right corner (e.g. the main XY graph).  Qt is the normal backend;
+Tk is supported as a fallback.
 """
 
 from __future__ import annotations
@@ -22,35 +24,28 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
-from typing import Callable, List, Tuple
+from typing import Callable, Hashable, List, Sequence, Tuple
 
-import numpy as np
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 
-import config
-from config import STROKE, TEST_SEQUENCE
-from hardware import sim_replay_profile
-from plotter import BLUE, GREEN, GREY, INK, PANEL, PLOT_BG, RED
+from .plotter import BLUE, GREEN, GREY, INK, PANEL, PLOT_BG, RED
 
 _TITLE = "Settings"
 _APPLY_NOTE = "Changes apply the next time the app starts."
-_MENU_CONFIG = "Configuration…"
-_MENU_PROFILE = "Test Profile…"
-_PROFILE_SIZE = (560, 420)      # Test Profile window (px): sits over the main graph's top-right corner
+_CHART_SIZE = (560, 420)        # chart window (px): sits over the docking axes' top-right corner
 
-# mode -> (time s, commanded spool position): HardwareInterface.sweep_profile
-SweepProfile = Callable[[str], Tuple[np.ndarray, np.ndarray]]
+MenuItem = Tuple[str, Callable[[], None]]          # (label, action)
+ConfigCheck = Callable[[str], List[str]]           # YAML text -> problems ([] = can be saved)
+ChartDraw = Callable[[Axes, Hashable], List[str]]  # draw entry on ax -> info lines (first one bold)
 
 
-def show_settings_menu(fig: Figure, anchor_ax: Axes, sweep_profile: SweepProfile,
-                       plot_ax: Axes) -> None:
-    """Show the settings menu under *anchor_ax* (the settings button) in
-    *fig*'s window and open the window for the item picked.  *plot_ax* is
-    the main XY graph, whose top-right corner the Test Profile window
-    docks to."""
+def show_settings_menu(fig: Figure, anchor_ax: Axes, items: Sequence[MenuItem]) -> None:
+    """Show a menu of *items* under *anchor_ax* (the settings button) in
+    *fig*'s window and run the action of the item picked."""
     window = _window(fig)
     canvas = fig.canvas
+    labels = [label for label, _action in items]
     # The button's bottom-left and bottom-right corners, in canvas pixels
     # from the top-left.
     bbox = anchor_ax.get_window_extent()
@@ -62,8 +57,8 @@ def show_settings_menu(fig: Figure, anchor_ax: Axes, sweep_profile: SweepProfile
         widget = canvas.get_tk_widget()
         picked = []
         menu = tk.Menu(widget, tearoff=0)
-        menu.add_command(label=_MENU_CONFIG, command=lambda: picked.append(_MENU_CONFIG))
-        menu.add_command(label=_MENU_PROFILE, command=lambda: picked.append(_MENU_PROFILE))
+        for label in labels:
+            menu.add_command(label=label, command=lambda label=label: picked.append(label))
         try:
             menu.tk_popup(widget.winfo_rootx() + int(x_px), widget.winfo_rooty() + int(y_px))
         finally:
@@ -75,43 +70,48 @@ def show_settings_menu(fig: Figure, anchor_ax: Axes, sweep_profile: SweepProfile
 
         ratio = getattr(canvas, "device_pixel_ratio", 1) or 1
         menu = QtWidgets.QMenu(canvas)
-        menu.addAction(_MENU_CONFIG)
-        menu.addAction(_MENU_PROFILE)
+        for label in labels:
+            menu.addAction(label)
         # Right-aligned under the button: it sits at the window's right edge.
         left = right_px / ratio - menu.sizeHint().width()
         action = menu.exec(canvas.mapToGlobal(QtCore.QPoint(int(left), int(y_px / ratio))))
         choice = action.text() if action is not None else None
 
-    if choice == _MENU_CONFIG:
-        open_config_editor(fig)
-    elif choice == _MENU_PROFILE:
-        open_test_profile(fig, sweep_profile, plot_ax)
+    for label, action in items:
+        if label == choice:
+            action()
+            return
 
 
-def open_config_editor(fig: Figure) -> bool:
-    """Open the config.yaml editor as a modal window over *fig*'s window.
-    Returns True if a new config.yaml was saved."""
-    path = config.editable_config_path()
+def open_config_editor(fig: Figure, path: Path, check: ConfigCheck, default_text: str = "") -> bool:
+    """Open the editor for the config file *path* as a modal window over
+    *fig*'s window (*default_text* when the file doesn't exist yet).
+    *check* lists the problems in edited text; Save writes only text with
+    none.  Returns True if the file was saved."""
+    path = Path(path)
     try:
-        text = path.read_text(encoding="utf-8") if path.is_file() else config.default_yaml_text()
+        text = path.read_text(encoding="utf-8") if path.is_file() else default_text
     except OSError as exc:
         print(f"[Settings] cannot read {path}: {exc}")
         return False
 
     window = _window(fig)
     if _is_tk(window):
-        return _TkEditor(window.winfo_toplevel(), path, text).run()
-    return _qt_config_editor(window, path, text)
+        return _TkEditor(window.winfo_toplevel(), path, text, check).run()
+    return _qt_config_editor(window, path, text, check)
 
 
-def open_test_profile(fig: Figure, sweep_profile: SweepProfile, plot_ax: Axes) -> None:
-    """Open the Test Profile window (spool position vs. time) as a modal
-    window docked to the top-right corner of *plot_ax*, the main XY graph."""
+def open_chart_window(fig: Figure, title: str, picker_label: str,
+                      choices: Sequence[Tuple[Hashable, str]], draw: ChartDraw,
+                      dock_ax: Axes) -> None:
+    """Open a modal chart window docked to *dock_ax*'s top-right corner.
+    *choices* are (key, name) pairs for the picker; *draw(ax, key)* draws
+    that entry and returns info lines shown above the chart."""
     window = _window(fig)
     if _is_tk(window):
-        _tk_test_profile(window.winfo_toplevel(), sweep_profile, fig, plot_ax)
+        _tk_chart_window(window.winfo_toplevel(), title, picker_label, choices, draw, fig, dock_ax)
     else:
-        _qt_test_profile(window, sweep_profile, fig, plot_ax)
+        _qt_chart_window(window, title, picker_label, choices, draw, fig, dock_ax)
 
 
 def _window(fig: Figure):
@@ -256,12 +256,11 @@ def _is_tk(window) -> bool:
     return window is not None and hasattr(window, "winfo_toplevel")
 
 
-def _check(text: str) -> List[str]:
+def _check(text: str, check: ConfigCheck) -> List[str]:
     """Problems in config YAML *text* (empty when it can be saved)."""
     if "\t" in text:
         return ["YAML does not allow tab characters: indent with spaces"]
-    _values, errors = config.parse_yaml_config(text)
-    return errors
+    return check(text)
 
 
 def _save(path: Path, text: str) -> None:
@@ -273,76 +272,26 @@ def _save(path: Path, text: str) -> None:
 
 
 # ===========================================================================
-# Test profile (shared by Qt and Tk)
-# ===========================================================================
-def _test_choices() -> List[Tuple[int, str]]:
-    return [(tid, f"{cfg.label}  ·  {cfg.title}") for tid, cfg in TEST_SEQUENCE.items()]
-
-
-def _describe(t: np.ndarray, x: np.ndarray) -> str:
-    if len(x) == 0:
-        return "no samples"
-    return (f"{len(x)} points · {t[-1]:.2f} s · "
-            f"spool {x.min():.3g} … {x.max():.3g} in")
-
-
-def _draw_test_profile(ax: Axes, tid: int, sweep_profile: SweepProfile) -> List[str]:
-    """Draw test *tid*'s spool position vs. time on *ax*; returns lines of
-    description (plain text) for the window's info label."""
-    cfg = TEST_SEQUENCE[tid]
-    ax.clear()
-    ax.set_facecolor(PLOT_BG)
-    ax.axhline(0, color=GREY, linewidth=0.8)
-    for sign in (1, -1):
-        ax.axhline(sign * STROKE, color=GREY, linestyle="--", linewidth=1,
-                   label="±Stroke (config)" if sign > 0 else None)
-
-    lines = [f"ID {tid} · Mode {cfg.mode}"]
-    try:
-        t, x = sweep_profile(cfg.mode)
-        ax.plot(t, x, color=BLUE, linewidth=1.8, label="Live sweep (commanded)")
-        lines.append(f"Live sweep: {_describe(t, x)}")
-    except Exception as exc:
-        lines.append(f"Live sweep: not available ({exc})")
-    try:
-        t, x = sim_replay_profile(cfg.sim_file)
-        ax.plot(t, x, color=GREEN, linewidth=1.5, marker="o", markersize=2.5,
-                label="Sim replay (CSV)")
-        lines.append(f"Sim replay ({cfg.sim_file}): {_describe(t, x)}")
-    except OSError as exc:
-        lines.append(f"Sim replay ({cfg.sim_file}): cannot load ({exc})")
-
-    # An axhline right after clear() keeps the previous test's x data range,
-    # so recompute the limits from what is drawn now.
-    ax.relim()
-    ax.autoscale_view()
-    ax.set_title(cfg.title, fontsize=10, color=INK)
-    ax.set_xlabel("Time (s)")
-    ax.set_ylabel("Spool Position (in)")
-    ax.legend(loc="best", fontsize=8, frameon=False)
-    return lines
-
-
-# ===========================================================================
 # Qt
 # ===========================================================================
-def _qt_test_profile(parent, sweep_profile: SweepProfile, main_fig: Figure, plot_ax: Axes) -> None:
+def _qt_chart_window(parent, title: str, picker_label: str, choices, draw: ChartDraw,
+                     main_fig: Figure, dock_ax: Axes) -> None:
     from html import escape
 
     from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
     from matplotlib.backends.qt_compat import QtWidgets
 
     dialog = QtWidgets.QDialog(parent)
-    dialog.setWindowTitle(f"{_TITLE} — Test Profile")
+    dialog.setWindowTitle(f"{_TITLE} — {title}")
     dialog.setModal(True)
-    dialog.resize(_PROFILE_SIZE[0], _PROFILE_SIZE[1])
+    dialog.resize(_CHART_SIZE[0], _CHART_SIZE[1])
     layout = QtWidgets.QVBoxLayout(dialog)
 
     row = QtWidgets.QHBoxLayout()
-    row.addWidget(QtWidgets.QLabel("<b>Test</b>"))
+    row.addWidget(QtWidgets.QLabel(f"<b>{escape(picker_label)}</b>"))
     picker = QtWidgets.QComboBox()
-    for tid, name in _test_choices():
-        picker.addItem(name, tid)
+    for key, name in choices:
+        picker.addItem(name, key)
     row.addWidget(picker, 1)
     layout.addLayout(row)
 
@@ -361,17 +310,17 @@ def _qt_test_profile(parent, sweep_profile: SweepProfile, main_fig: Figure, plot
     layout.addWidget(buttons)
 
     def show(_index: int = 0) -> None:
-        lines = _draw_test_profile(ax, picker.currentData(), sweep_profile)
+        lines = draw(ax, picker.currentData()) or [""]
         info.setText(f"<b>{escape(lines[0])}</b><br><span style='color:{GREY}'>"
                      + "<br>".join(escape(s) for s in lines[1:]) + "</span>")
         canvas.draw_idle()
 
     picker.currentIndexChanged.connect(show)
     show()
-    _exec_corner_docked_qt(dialog, parent, main_fig, plot_ax)
+    _exec_corner_docked_qt(dialog, parent, main_fig, dock_ax)
 
 
-def _qt_config_editor(parent, path: Path, text: str) -> bool:
+def _qt_config_editor(parent, path: Path, text: str, check: ConfigCheck) -> bool:
     from matplotlib.backends.qt_compat import QtCore, QtGui, QtWidgets
 
     class Highlighter(QtGui.QSyntaxHighlighter):
@@ -433,7 +382,7 @@ def _qt_config_editor(parent, path: Path, text: str) -> bool:
 
     def on_save():
         new_text = editor.toPlainText()
-        errors = _check(new_text)
+        errors = _check(new_text, check)
         if errors:
             errors_label.setText("Not saved:\n" + "\n".join(f"• {e}" for e in errors))
             return
@@ -466,22 +415,23 @@ def _qt_config_editor(parent, path: Path, text: str) -> bool:
 # ===========================================================================
 # Tk
 # ===========================================================================
-def _tk_test_profile(root, sweep_profile: SweepProfile, main_fig: Figure, plot_ax: Axes) -> None:
+def _tk_chart_window(root, title: str, picker_label: str, choices, draw: ChartDraw,
+                     main_fig: Figure, dock_ax: Axes) -> None:
     import tkinter as tk
     from tkinter import ttk
 
     from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 
     win = tk.Toplevel(root)
-    win.title(f"{_TITLE} — Test Profile")
-    win.geometry(f"{_PROFILE_SIZE[0]}x{_PROFILE_SIZE[1]}")
+    win.title(f"{_TITLE} — {title}")
+    win.geometry(f"{_CHART_SIZE[0]}x{_CHART_SIZE[1]}")
     win.configure(background=PANEL)
     win.transient(root)
 
-    choices = _test_choices()
+    choices = list(choices)
     row = tk.Frame(win, background=PANEL)
     row.pack(fill="x", padx=8, pady=(8, 4))
-    tk.Label(row, text="Test", background=PANEL, foreground=INK).pack(side="left")
+    tk.Label(row, text=picker_label, background=PANEL, foreground=INK).pack(side="left")
     picker = ttk.Combobox(row, state="readonly", values=[name for _tid, name in choices])
     picker.pack(side="left", fill="x", expand=True, padx=6)
     info = tk.Label(win, text="", justify="left", anchor="w", background=PANEL, foreground=GREY)
@@ -495,24 +445,25 @@ def _tk_test_profile(root, sweep_profile: SweepProfile, main_fig: Figure, plot_a
     tk.Button(win, text="Close", width=10, command=win.destroy).pack(side="right", padx=8, pady=8)
 
     def show(_event=None) -> None:
-        tid = choices[picker.current()][0]
-        info.configure(text="\n".join(_draw_test_profile(ax, tid, sweep_profile)))
+        key = choices[picker.current()][0]
+        info.configure(text="\n".join(draw(ax, key)))
         canvas.draw_idle()
 
     picker.bind("<<ComboboxSelected>>", show)
     picker.current(0)
     show()
-    _run_corner_docked_tk(win, root, main_fig, plot_ax)
+    _run_corner_docked_tk(win, root, main_fig, dock_ax)
 
 
 class _TkEditor:
-    def __init__(self, root, path: Path, text: str):
+    def __init__(self, root, path: Path, text: str, check: ConfigCheck):
         import tkinter as tk
         from tkinter import font as tkfont
 
         self._tk = tk
         self._root = root
         self._path = path
+        self._check = check
         self._saved = False
         self._original = text
 
@@ -563,7 +514,7 @@ class _TkEditor:
 
     def _on_save(self) -> None:
         text = self._current()
-        errors = _check(text)
+        errors = _check(text, self._check)
         if not errors:
             try:
                 _save(self._path, text)
