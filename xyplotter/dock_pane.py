@@ -6,7 +6,10 @@ The dock pane at the main window's right, beside the graph: one tab per page
 button.
 
 Unfolding widens the window by the pane's width, as far as the screen allows,
-so the graph keeps its size; folding gives the width back.  The pane does not
+so the graph keeps its size; folding gives the width back.  When the window is
+resized or maximized, graph and pane grow in proportion.  In Qt, pages line
+their content up with the main graph's plot area (Page.align), also while the
+window is resized (in Tk too).  The pane does not
 block the main window: tests can run while it is open.  A folded pane keeps
 its pages, so unsaved edits are still there when it unfolds.  Qt is the normal
 backend; Tk is the fallback.
@@ -15,13 +18,16 @@ backend; Tk is the fallback.
 from __future__ import annotations
 
 import re
-from typing import Callable, Protocol, Sequence, Tuple
+from typing import Callable, Optional, Protocol, Sequence, Tuple
 
+from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 
 from .window import BLUE, GREY, GRID, INK, PANEL, PANEL_2
 
-PANE_WIDTH = 400            # px; in Qt the divider can be dragged to widen it
+PANE_WIDTH = 400            # least width (px)
+_SHARE = 0.4 / 1.4          # the pane's share of the window's width: 400 px beside a 1000 px
+                            # graph; in Qt, dragging the divider changes it
 
 
 class Page(Protocol):
@@ -33,14 +39,20 @@ class Page(Protocol):
     def build_tk(self, parent): ...              # -> its Frame in *parent*
     def set_shown(self, shown: bool) -> None: ...    # it came into view / went out of view
     def can_close(self) -> bool: ...             # False keeps the main window open
+    # Optional: line content up with the main graph's plot area.  *guide()*
+    # gives its (top, bottom) in the main window's coordinates (px),
+    # as it is now: keep it and call it whenever the page lays itself out.
+    # def align(self, guide: Callable[[], Tuple[int, int]]) -> None: ...
 
 
 class DockPane:
-    """The pane of *fig*'s window, folded until toggle().  Use on the GUI thread."""
+    """The pane of *fig*'s window, folded until toggle().  Pages line up with
+    *guide_ax*, the main graph's axes, when given.  Use on the GUI thread."""
 
-    def __init__(self, fig: Figure, pages: Sequence[Page]) -> None:
+    def __init__(self, fig: Figure, pages: Sequence[Page], guide_ax: Optional[Axes] = None) -> None:
         self.is_open = False
         self._fig = fig
+        self._guide_ax = guide_ax
         self._pages = tuple(pages)
         self._current = 0                        # index of the tab in front
         self._view = None                        # the toolkit's widgets, once built
@@ -52,7 +64,8 @@ class DockPane:
             return
         if self._view is None:
             view = _TkView if hasattr(window, "winfo_toplevel") else _QtView
-            self._view = view(window, self._fig, self._pages, self._show_page, self._can_close)
+            self._view = view(window, self._fig, self._pages, self._show_page, self._can_close,
+                              self._guide_ax)
         self.is_open = not self.is_open
         if self.is_open:
             self._view.unfold()
@@ -70,6 +83,15 @@ class DockPane:
         return all(page.can_close() for page in self._pages)
 
 
+def _pane_width(window_width: int, share: float) -> int:
+    return max(PANE_WIDTH, round(window_width * share))
+
+
+def _beside(graph_width: int, share: float) -> int:
+    """Width of a pane that has *share* of the window beside a graph this wide."""
+    return max(PANE_WIDTH, round(graph_width * share / (1 - share)))
+
+
 def _widened(x: int, width: int, screen_left: int, screen_right: int, room: int) -> Tuple[int, int]:
     """(new x, new width) of a window made up to *room* px wider without
     leaving the screen; it moves left when its right side has no space."""
@@ -82,12 +104,20 @@ def _widened(x: int, width: int, screen_left: int, screen_right: int, room: int)
 # ===========================================================================
 class _QtView:
     def __init__(self, window, fig: Figure, pages: Sequence[Page],
-                 on_page: Callable[[int], None], can_close: Callable[[], bool]) -> None:
+                 on_page: Callable[[int], None], can_close: Callable[[], bool],
+                 guide_ax: Optional[Axes]) -> None:
         from matplotlib.backends.qt_compat import QtCore, QtWidgets
 
         self._window, self._fig = window, fig
-        self._width = PANE_WIDTH
-        self._added = 0                          # px the window was widened by
+        self._guide_ax = guide_ax
+        self._aligned = [page for page in pages if hasattr(page, "align")]
+        self._align_pending = False
+        self._share = _SHARE
+        self._pressed_width = 0                  # the dock's width when the divider was pressed
+        self._fit_pending = False
+        self._grown = 0.0                        # part of the window's width added by unfolding
+        self._divider = window.style().pixelMetric(
+            QtWidgets.QStyle.PixelMetric.PM_DockWidgetSeparatorExtent, None, window)
 
         tabs = QtWidgets.QTabWidget()
         tabs.setMinimumWidth(PANE_WIDTH)
@@ -104,6 +134,7 @@ class _QtView:
         for page in pages:
             tabs.addTab(page.build_qt(), page.title)
         tabs.currentChanged.connect(on_page)
+        tabs.currentChanged.connect(lambda _index: self._align_soon())
 
         dock = self._dock = QtWidgets.QDockWidget(window)
         dock.setObjectName("dock_pane_dock")
@@ -116,44 +147,116 @@ class _QtView:
         window.addDockWidget(QtCore.Qt.DockWidgetArea.RightDockWidgetArea, dock)
         dock.hide()
 
-        class CloseGuard(QtCore.QObject):
+        view = self
+
+        class WindowEvents(QtCore.QObject):
             def eventFilter(self, _obj, event):
-                if event.type() == QtCore.QEvent.Type.Close and not can_close():
+                kind = event.type()
+                if kind == QtCore.QEvent.Type.Resize:
+                    view._align()
+                    view._fit_soon()
+                # The window itself gets the mouse only on the divider.
+                elif kind == QtCore.QEvent.Type.MouseButtonPress:
+                    view._pressed_width = view._dock.width()
+                elif kind == QtCore.QEvent.Type.MouseButtonRelease:
+                    view._keep_dragged_share()
+                elif kind == QtCore.QEvent.Type.Close and not can_close():
                     event.ignore()
                     return True
                 return False
 
-        self._guard = CloseGuard(window)
-        window.installEventFilter(self._guard)
+        self._events = WindowEvents(window)
+        window.installEventFilter(self._events)
+
+        class DockEvents(QtCore.QObject):
+            def eventFilter(self, _obj, event):
+                if event.type() in (QtCore.QEvent.Type.Resize, QtCore.QEvent.Type.Show):
+                    view._align()
+                    view._align_soon()
+                return False
+
+        self._dock_events = DockEvents(dock)
+        dock.installEventFilter(self._dock_events)
+        # At once, so the pane moves in step with the graph while the window
+        # is dragged to a new size; and again once Qt has laid everything out.
+        fig.canvas.mpl_connect("resize_event", lambda _event: (self._align(), self._align_soon()))
 
     def _resizable(self) -> bool:
         return not (self._window.isMaximized() or self._window.isFullScreen())
 
-    def unfold(self) -> None:
-        from matplotlib.backends.qt_compat import QtCore, QtWidgets
+    def _fit_soon(self) -> None:
+        """Fit the pane once Qt has laid the window out at its new size."""
+        from matplotlib.backends.qt_compat import QtCore
 
+        if not self._fit_pending:
+            self._fit_pending = True
+            QtCore.QTimer.singleShot(0, self._fit)
+
+    def _keep_dragged_share(self) -> None:
+        width = self._dock.width()
+        if self._dock.isVisible() and width != self._pressed_width:
+            self._share = width / (self._window.width() - self._divider)
+
+    def _fit(self) -> None:
+        """Give the pane its share of the window's width."""
+        from matplotlib.backends.qt_compat import QtCore
+
+        self._fit_pending = False
+        if self._dock.isVisible():
+            width = _pane_width(self._window.width() - self._divider, self._share)
+            self._window.resizeDocks([self._dock], [width], QtCore.Qt.Orientation.Horizontal)
+        self._align_soon()
+
+    def _align_soon(self) -> None:
+        """Line the pages up once Qt has laid the window out."""
+        from matplotlib.backends.qt_compat import QtCore
+
+        if self._aligned and self._guide_ax is not None and not self._align_pending:
+            self._align_pending = True
+            QtCore.QTimer.singleShot(0, self._align)
+
+    def _guide(self) -> Tuple[int, int]:
+        """The main graph's plot area, (top, bottom) in the window's
+        coordinates, as it is now.  From the canvas widget's own geometry,
+        which Qt updates before any resize event is handled, so it is right
+        whichever widget hears of a resize first."""
+        from matplotlib.backends.qt_compat import QtCore
+
+        canvas = self._fig.canvas
+        box = self._guide_ax.get_position()               # figure fractions, from the bottom
+        origin = canvas.mapTo(self._window, QtCore.QPoint(0, 0)).y()
+        return (origin + round((1 - box.y1) * canvas.height()),
+                origin + round((1 - box.y0) * canvas.height()))
+
+    def _align(self) -> None:
+        """Have the pages line up with the main graph's plot area now."""
+        self._align_pending = False
+        if self._guide_ax is None or not self._dock.isVisible():
+            return
+        for page in self._aligned:
+            page.align(self._guide)
+
+    def unfold(self) -> None:
         window = self._window
-        self._added = 0
+        self._grown = 0.0
         if self._resizable():
             screen = window.screen().availableGeometry()
             frame = window.frameGeometry()
             border = frame.width() - window.width()
-            divider = window.style().pixelMetric(
-                QtWidgets.QStyle.PixelMetric.PM_DockWidgetSeparatorExtent, None, window)
             x, width = _widened(frame.x(), frame.width(), screen.left(), screen.right() + 1,
-                                self._width + divider)
-            self._added = width - frame.width()
-            if self._added:
+                                _beside(window.width(), self._share) + self._divider)
+            added = width - frame.width()
+            if added:
                 window.resize(width - border, window.height())
                 window.move(x, frame.y())
+                self._grown = added / (width - border)
         self._dock.show()
-        window.resizeDocks([self._dock], [self._width], QtCore.Qt.Orientation.Horizontal)
+        self._fit()
 
     def fold(self) -> None:
-        self._width = self._dock.width()         # as dragged, for the next time
         self._dock.hide()
-        if self._added and self._resizable():
-            self._window.resize(self._window.width() - self._added, self._window.height())
+        if self._grown and self._resizable():
+            self._window.resize(round(self._window.width() * (1 - self._grown)), self._window.height())
 
     def focus_graph(self) -> None:
         self._fig.canvas.setFocus()
@@ -164,13 +267,17 @@ class _QtView:
 # ===========================================================================
 class _TkView:
     def __init__(self, window, fig: Figure, pages: Sequence[Page],
-                 on_page: Callable[[int], None], can_close: Callable[[], bool]) -> None:
+                 on_page: Callable[[int], None], can_close: Callable[[], bool],
+                 guide_ax: Optional[Axes] = None) -> None:
         import tkinter as tk
         from tkinter import ttk
 
         root = self._root = window.winfo_toplevel()
         self._graph = fig.canvas.get_tk_widget()
-        self._added = 0                          # px the window was widened by
+        self._grown = 0.0                        # part of the window's width added by unfolding
+        self._guide_ax = guide_ax
+        self._aligned = [page for page in pages if hasattr(page, "align")]
+        self._align_pending = False
 
         frame = self._frame = tk.Frame(root, background=PANEL, width=PANE_WIDTH)
         frame.is_dock_pane = True
@@ -179,8 +286,13 @@ class _TkView:
         for page in pages:
             tabs.add(page.build_tk(tabs), text=page.title)
         tabs.pack(fill="both", expand=True)
-        tabs.bind("<<NotebookTabChanged>>", lambda _event: on_page(tabs.index("current")))
+        tabs.bind("<<NotebookTabChanged>>", lambda _event: (on_page(tabs.index("current")),
+                                                           self._align_soon()))
 
+        root.bind("<Configure>", self._on_configure, add="+")
+        # At once, so the pane moves in step with the graph; and again once
+        # Tk has laid everything out.
+        fig.canvas.mpl_connect("resize_event", lambda _event: (self._align(), self._align_soon()))
         manager = fig.canvas.manager
         root.protocol("WM_DELETE_WINDOW", lambda: can_close() and _close_figure(manager))
 
@@ -193,22 +305,62 @@ class _TkView:
     def _resizable(self) -> bool:
         return self._root.state() == "normal"
 
+    def _on_configure(self, event) -> None:
+        """The window was resized: give the pane its share of the width."""
+        if event.widget is self._root:
+            self._frame.configure(width=_pane_width(event.width, _SHARE))
+        self._align_soon()
+
+    def _guide(self) -> Tuple[int, int]:
+        """The main graph's plot area, (top, bottom) in the window's
+        coordinates (px), from the canvas widget's geometry as it is now."""
+        graph = self._graph
+        box = self._guide_ax.get_position()               # figure fractions, from the bottom
+        origin = graph.winfo_rooty() - self._root.winfo_rooty()
+        height = graph.winfo_height()
+        return origin + round((1 - box.y1) * height), origin + round((1 - box.y0) * height)
+
+    def _align_soon(self) -> None:
+        if self._aligned and self._guide_ax is not None and not self._align_pending:
+            self._align_pending = True
+            self._root.after_idle(self._align)
+
+    def _align(self) -> None:
+        """Have the pages line up with the main graph's plot area now."""
+        self._align_pending = False
+        if self._guide_ax is None or not self._frame.winfo_ismapped():
+            return
+        for page in self._aligned:
+            page.align(self._guide)
+
     def unfold(self) -> None:
-        self._added = 0
+        self._grown = 0.0
         if self._resizable():
             w, h, x, y = self._geometry()
-            new_x, new_w = _widened(x, w, 0, self._root.winfo_screenwidth(), PANE_WIDTH)
-            self._added = new_w - w
-            if self._added:
+            new_x, new_w = _widened(x, w, 0, self._root.winfo_screenwidth(), _beside(w, _SHARE))
+            if new_w > w:
+                self._grown = (new_w - w) / new_w
                 self._root.geometry(f"{new_w}x{h}+{new_x}+{y}")
         self._frame.pack(side="right", fill="y", before=self._graph)
+        self._set_min_width(PANE_WIDTH)
+        self._align_soon()
+
+    def _set_min_width(self, pane: int) -> None:
+        """The window's least size: the graph's (set at startup, see
+        window._keep_min_size) plus *pane* px for the unfolded pane."""
+        root = self._root
+        root.pane_min_width = pane
+        base = getattr(root, "base_min_size", None)
+        if base is not None:
+            root.minsize(base[0] + pane, base[1])
 
     def fold(self) -> None:
         # Resize first: the graph is then drawn once, at its final width.
-        if self._added and self._resizable():
+        if self._grown and self._resizable():
             w, h, x, y = self._geometry()
-            self._root.geometry(f"{w - self._added}x{h}+{x}+{y}")
+            self._root.geometry(f"{round(w * (1 - self._grown))}x{h}+{x}+{y}")
         self._frame.pack_forget()
+        self._set_min_width(0)
 
     def focus_graph(self) -> None:
         self._graph.focus_set()

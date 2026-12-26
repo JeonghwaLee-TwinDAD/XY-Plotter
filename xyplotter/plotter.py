@@ -263,7 +263,7 @@ class XYPlotter:
 
         # The dock pane, folded until its arrow button is clicked.
         pages = self.pane_pages()
-        self._pane = DockPane(self.window.fig, pages)
+        self._pane = DockPane(self.window.fig, pages, guide_ax=self.window.ax)
         self.window.btn_pane.ax.set_visible(bool(pages))
         if pages:
             self.window.on_toggle_pane = self._toggle_pane

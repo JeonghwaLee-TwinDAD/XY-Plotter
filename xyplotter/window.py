@@ -279,6 +279,32 @@ def _qt_toolbar(fig: Figure):
     return toolbar
 
 
+def _keep_min_size(fig: Figure) -> None:
+    """Make the graph's size at startup its least size, so the window cannot be
+    resized smaller than it opened.  With the dock pane unfolded, the window's
+    least width is then the graph's plus the pane's."""
+    canvas = fig.canvas
+    if hasattr(canvas, "setMinimumSize"):                # Qt
+        canvas.setMinimumSize(canvas.size())
+    elif hasattr(canvas, "get_tk_widget"):               # Tk: the whole window, pane folded
+        root = canvas.get_tk_widget().winfo_toplevel()
+
+        def apply() -> None:
+            # Only once the window is on screen: before that Tk reports a
+            # placeholder size.  The dock pane adds its width while unfolded.
+            if not root.winfo_ismapped():
+                root.after(50, apply)
+                return
+            root.update_idletasks()
+            extra = getattr(root, "pane_min_width", 0)
+            root.minsize(root.winfo_width() - extra, root.winfo_height())
+            root.base_min_size = root.minsize()
+            if extra:
+                root.minsize(root.base_min_size[0] + extra, root.base_min_size[1])
+
+        root.after_idle(apply)
+
+
 def _qt_push_right(toolbar) -> None:
     """Make widgets added to a Qt toolbar from now on sit at its right end."""
     from matplotlib.backends.qt_compat import QtWidgets
@@ -439,7 +465,7 @@ _READING_CARD_W_PX = 145   # left / right reading cards (row still clears the te
 _ZERO_W_PX    = 50     # Zero button next to the X card
 _CARD_H_PX    = 34
 _CARD_GAP_PX  = 10     # horizontal gap between cards
-_PANE_BTN_W_PX     = 40    # dock pane (arrow) button, right of Start; row height (_CARD_H_PX)
+_PANE_BTN_W_PX     = 34    # dock pane (arrow) button, right of Start; row height (_CARD_H_PX)
 _PANE_BTN_RIGHT_PX = 10    # its gap from the graph area's right edge
 _PANE_BTN_GAP_PX   = 8     # least gap from the Start button (narrow windows)
 
@@ -629,6 +655,7 @@ class PlotWindow:
         # Label offsets are in points but the data scales with the window,
         # so re-check annotation clearance after a resize (see _on_resize).
         self.fig.canvas.mpl_connect("resize_event", self._on_resize)
+        _keep_min_size(self.fig)
 
     def _build_axes(self) -> None:
         """Left (primary) axis, right axis, quadrant labels, guides, and the
@@ -746,7 +773,7 @@ class PlotWindow:
         ax_pane = self.fig.add_axes([0.01, 0.9, 0.04, 0.06])
         self.btn_pane = Button(ax_pane, "")
         self.btn_pane.on_clicked(self._toggle_pane)
-        style_button(self.btn_pane, fill=PANEL_2, text_color=INK, fontsize=12)
+        style_button(self.btn_pane, fill=PANEL_2, text_color=INK, fontsize=10)
         self.set_pane_open(False)
 
         def rule(w_px, h_px):
