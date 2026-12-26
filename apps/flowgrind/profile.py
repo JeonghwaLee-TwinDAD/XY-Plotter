@@ -3,7 +3,8 @@ apps/flowgrind/profile.py
 -------------------------
 The Test Profile chart: spool position (across, as on the main graph) against
 time (up) for each test — the live sweep's commanded profile and the replayed
-sim CSV.  Shown on a ChartPage in the dock pane, for the test chosen in the
+sim CSV, both on the live sweep's clock (the replay's samples sit at the times
+the live sweep reaches their positions).  Shown on a ChartPage in the dock pane, for the test chosen in the
 main window's selector.
 While a test runs, track_measured shows the spool's progress on it.
 """
@@ -27,12 +28,12 @@ SweepProfile = Callable[[str], Tuple[np.ndarray, np.ndarray]]   # mode -> (time,
 def _describe(t: np.ndarray, x: np.ndarray) -> str:
     if len(x) == 0:
         return "no samples"
-    return (f"{len(x)} points · {t[-1]:.2f} s · "
+    return (f"{len(x)} points · {t[-1] - t[0]:.2f} s · "
             f"spool {x.min():.3g} … {x.max():.3g} in")
 
 
 def _count(t: np.ndarray) -> str:
-    return f" · {len(t)} pts · {t[-1]:.2f} s" if len(t) else ""
+    return f" · {len(t)} pts · {t[-1] - t[0]:.2f} s" if len(t) else ""
 
 
 def draw_test_profile(ax: Axes, tid: int, sweep_profile: SweepProfile) -> List[str]:
@@ -55,7 +56,7 @@ def draw_test_profile(ax: Axes, tid: int, sweep_profile: SweepProfile) -> List[s
     except Exception as exc:
         lines.append(f"Live sweep: not available ({exc})")
     try:
-        t, x = sim_replay_profile(cfg.sim_file)
+        t, x = sim_replay_profile(cfg.sim_file, cfg.mode)
         ax.plot(x, t, color=GREEN, linewidth=1.5, marker="o", markersize=2.5,
                 label=f"Sim replay (CSV){_count(t)}")
         lines.append(f"Sim replay ({cfg.sim_file}): {_describe(t, x)}")
@@ -84,7 +85,7 @@ def track_measured(ax: Axes, tid: int, positions: Sequence[float],
             line.set_data([], [])
         return
     step = config.tests.test_sequence[tid]
-    times = (sim_replay_profile(step.sim_file) if replayed else sweep_profile(step.mode))[0]
+    times = (sim_replay_profile(step.sim_file, step.mode) if replayed else sweep_profile(step.mode))[0]
     n = min(len(times), len(positions))
     t, x = times[:n], positions[:n]
     if not drawn:

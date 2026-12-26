@@ -5,7 +5,7 @@ Data acquisition building blocks for XY-plotter applications.
 
   • AnalogInput — a continuous NI-DAQmx voltage task on a few aliased
     channels; each read returns the mean of the newest samples per channel.
-  • resolve_resource / load_xy_csv / replay_times — find and read the (x, y)
+  • resolve_resource / load_xy_csv — find and read the (x, y)
     CSV files an application replays when it simulates a sweep.
 
 nidaqmx is imported here, so the package must be installed even when an
@@ -181,7 +181,3 @@ def load_xy_csv(path: Path) -> List[Tuple[float, float]]:
             samples.append((x, y))
     return samples
 
-
-def replay_times(count: int, step_s: float) -> np.ndarray:
-    """Times (s) of *count* samples replayed one every *step_s*."""
-    return np.arange(count) * step_s

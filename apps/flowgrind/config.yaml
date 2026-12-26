@@ -32,12 +32,12 @@ daq:
 
 sweep:
   sweep_steps: 200           # position steps of a linear sweep (No Load, PG, Leak)
-  sweep_step_delay: 0.010    # s per linear-sweep step (nominal; the live loop does not pace itself yet)
+  sweep_step_delay: 0.010    # s per linear-sweep step; the live sweep keeps to these times
   lap_profile_dt: 0.04       # s per lap-profile step (3-way and 4-way lap)
   lap_null_band: 1.0         # the lap profile crosses ±this slowly, x-axis units
   lap_rate_far: 2.0          # lap-profile speed outside the null band, x-axis units/s
   lap_rate_close: 0.5        # lap-profile speed inside the null band, x-axis units/s
-  sim_csv_step_delay: 0.03   # s between replayed sim CSV points
+  sim_replay_speed: 1.0      # replayed sweeps run on the live sweep's clock, this many times faster (2 → half the time)
 
 part:
   part_number: "28010712-105"

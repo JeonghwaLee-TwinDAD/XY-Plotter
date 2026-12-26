@@ -71,7 +71,7 @@ class Sweep:
     lap_null_band: PosFloat
     lap_rate_far: PosFloat
     lap_rate_close: PosFloat
-    sim_csv_step_delay: PosFloat        # s
+    sim_replay_speed: PosFloat          # × the live sweep's clock
 
 
 @dataclass(frozen=True)
