@@ -22,7 +22,7 @@ from .window import GREY, INK, PANEL
 
 _CHART_HEIGHT = 320         # starting chart height (px); it then fills the pane
 _MIN_SIZE = (PANE_WIDTH - 40, 280)   # least chart size (px), so its labels stay readable
-_MARGINS = (58, 14, 30, 48)          # plot area's left, right, top, bottom margins (px) when not aligned
+_MARGINS = (66, 14, 30, 48)          # plot area's left, right, top, bottom margins (px) when not aligned
 _REFRESH_S = 0.1            # least time between live updates
 
 ChartDraw = Callable[[Axes, Hashable], List[str]]  # draw entry on ax -> info lines (first one is the title)

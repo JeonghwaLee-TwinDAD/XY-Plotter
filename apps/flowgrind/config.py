@@ -65,8 +65,6 @@ class Hardware:
 
 @dataclass(frozen=True)
 class Sweep:
-    sweep_steps: PosInt
-    sweep_step_delay: PosFloat          # s
     lap_profile_dt: PosFloat            # s
     lap_null_band: PosFloat
     lap_rate_far: PosFloat

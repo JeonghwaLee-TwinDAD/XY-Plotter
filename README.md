@@ -94,7 +94,7 @@ Two settings under `hardware:` in `config.yaml`:
 - `simulate_sweeps: true` (the default) replays the recorded sweeps in `sim/` for every test. The DAQ is then used only for the live readings between tests.
 - `simulation: true` doesn't open the DAQ at all.
 
-Replayed sweeps run on the same clock as a live sweep, so a lap test takes about 10 s either way. To speed replays up while developing, raise `sim_replay_speed` under `sweep:` (2 = twice as fast).
+Replayed sweeps run on the same clock as a live sweep, sped up by `sim_replay_speed` under `sweep:` (10 by default, so a replayed lap test takes about 1 s instead of the 10 s a live one takes; 1 = real time).
 
 If the DAQ can't be opened, the app replays the sim files anyway. The `nidaqmx` package must be installed even when fully simulated.
 

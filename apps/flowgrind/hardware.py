@@ -32,7 +32,6 @@ _CHANNELS = (("ai0", "Position"), ("ai1", "Flow"), ("ai2", "Pressure"))
 _CH_POSITION, _CH_FLOW, _CH_PRESSURE = 0, 1, 2
 
 _PRESSURE_MODES = ("PG", "NoLoad")              # their Y is pressure; the rest plot flow
-_LAP_MODES = ("3way-C1", "3way-C2", "4wayLap")  # swept with the slow-through-null profile
 
 
 def load_sim_csv(rel_path: str) -> List[Tuple[float, float]]:
@@ -73,24 +72,19 @@ def _build_profile(ramp_start: float, null_upper: float, null_lower: float, ramp
 
 
 def sweep_profile(mode: str) -> Tuple[np.ndarray, np.ndarray]:
-    """(time s, target spool position) of the live sweep for *mode*: the lap
-    tests ramp at sweep.lap_rate_far to the null band (±sweep.lap_null_band),
-    cross it at sweep.lap_rate_close and ramp at sweep.lap_rate_far to the end;
-    the others are a linear hardware.stroke → −hardware.stroke sweep of
-    sweep.sweep_steps steps, one per sweep.sweep_step_delay.  This is the
-    one clock of a test: the live sweep keeps to it, and replayed sweeps and
-    the measured progress are timed from it."""
-    if mode in _LAP_MODES:
-        targets = _build_profile(
-            config.hardware.stroke, config.sweep.lap_null_band,
-            -config.sweep.lap_null_band, -config.hardware.stroke,
-            config.sweep.lap_rate_far, config.sweep.lap_rate_close, "decreasing", config.sweep.lap_profile_dt
-        )
-        step = config.sweep.lap_profile_dt
-    else:
-        targets = np.linspace(config.hardware.stroke, -config.hardware.stroke, config.sweep.sweep_steps + 1)
-        step = config.sweep.sweep_step_delay
-    return np.arange(len(targets)) * step, targets
+    """(time s, target spool position) of the live sweep.  Every test uses
+    the same profile, whatever its *mode*: from hardware.stroke it ramps at
+    sweep.lap_rate_far to the null band (±sweep.lap_null_band), crosses it at
+    sweep.lap_rate_close and ramps at sweep.lap_rate_far to −hardware.stroke,
+    one step per sweep.lap_profile_dt.  This is the one clock of a test: the
+    live sweep keeps to it, and replayed sweeps and the measured progress
+    are timed from it."""
+    targets = _build_profile(
+        config.hardware.stroke, config.sweep.lap_null_band,
+        -config.sweep.lap_null_band, -config.hardware.stroke,
+        config.sweep.lap_rate_far, config.sweep.lap_rate_close, "decreasing", config.sweep.lap_profile_dt
+    )
+    return np.arange(len(targets)) * config.sweep.lap_profile_dt, targets
 
 
 def profile_times(xs: np.ndarray, mode: str) -> np.ndarray:
