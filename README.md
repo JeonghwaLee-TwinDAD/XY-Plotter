@@ -1,104 +1,101 @@
-XY Plotter
-==========
+# XY Plotter
 
-Overview
---------
-A framework for XY-plotter test stands (xyplotter/), and the applications
-built on it (apps/). Flow Grind is the first application.
+A framework for XY-plotter test stands (`xyplotter/`) and the applications built on it (`apps/`). The first application is **Flow Grind**, the test-stand app for flow-grinding spool valves.
 
-Flow Grind is the test-stand application for flow-grinding spool valves. It sweeps the spool
-with an NI-DAQmx device (PXIe-4300), plots flow and pressure against spool
-position live, runs the flow-grind tests (3-way and 4-way lap, no-load drift,
-pressure gain, leakage), annotates the results on the plot, and logs each run
-to CSV.
+Flow Grind sweeps the spool with an NI-DAQmx device (PXIe-4300) and plots flow and pressure against spool position live. It runs the flow-grind tests, shows the results on the plot and logs each run to CSV. The tests are 3-way lap (C1 and C2), 4-way lap, no-load drift, pressure gain and leakage.
 
-Layout
-------
-xyplotter/ — the framework; it knows nothing about a particular test:
-- plotter.py — XYPlotter, the parent class of every application: selector
-  groups, the startup → preUUT → execute → postUUT lifecycle, acquisition,
-  results box and logging. Also the Hardware protocol.
-- window.py — PlotWindow, the live plot window an XYPlotter owns: X against two
-  Y axes, indicator cards, Start/Zero/dock pane buttons, hardware status lamp,
-  display shifts and automatic label placement. PlotSpec/AxisSpec say what the
-  axes are.
-- daq.py — AnalogInput (NI-DAQmx continuous task) and sim-file helpers.
-- datalog.py — DataLogger: writes each run's raw curves to a timestamped CSV;
-  ResultsLog: appends each test's values, limits and PASS/FAIL to results.csv.
-- config.py — strict YAML config loader, checked against an app's config classes.
-- dock_pane.py — the foldable pane at the main window's right, one tab per page.
-- chart_page.py, config_page.py — its pages: a chart, and a config.yaml editor.
+## For the test stand
 
-apps/flowgrind/ — the Flow Grind application:
-- app.py — entry point: sets the serial number, starts FlowGrind,
-  releases the hardware on exit.
-- flowgrind.py — FlowGrind, a child class of XYPlotter: the plot's axes, selector groups, and each
-  test's analysis calls and annotations.
-- analysis.py — analysis for each test (lap chart method, no-load drift,
-  pressure gain, leakage).
-- hardware.py — HardwareInterface: the stand's DAQ channels, sweep profiles and
-  simulated sweeps.
-- results.py — what each test writes to results.csv.
-- profile.py — the Test Profile chart (spool position vs. time).
-- config.yaml / config.py — every setting, and the classes (one per YAML
-  section, same names) it is checked against.
-- backfill.py — adds results.csv rows for raw logs written before results were
-  logged, recomputed with the same analysis.
-- dashboard.py — builds dashboard.html (from dashboard_template.html): yield,
-  fails by test, trends and distributions against the limits, and each run's
-  curves. One offline file with the data embedded.
-- sim/ — recorded sweeps replayed when simulate_sweeps is on.
+### Install
 
-main.py, backfill.py and dashboard.py at the top level start the Flow Grind
-versions, so the old commands still work.
+1. Install Python 3.14 or later from python.org, and tick "Add python.exe to PATH".
+2. For live measurements, install the NI-DAQmx driver from NI.
+3. In this folder, install the packages:
 
-documents/ — reference patents, articles, validation reports and the original
-program the app was refactored from.
+   ```
+   python -m pip install numpy matplotlib PyQt6 scipy pandas pyyaml nidaqmx
+   ```
 
-Requirements
-------------
-- Python 3.10+ (environment.yml uses 3.14)
-- numpy, matplotlib, PyQt6 (Qt window; without PyQt6 matplotlib falls back to Tk)
-- scipy (analysis), pandas (logging) and PyYAML (configuration)
-- nidaqmx 1.5+ (needed even when fully simulated) and the NI-DAQmx driver for
-  live acquisition
+4. Check that the app will get its normal Qt window:
 
-Install
--------
-With Anaconda or Miniconda, in this folder:
+   ```
+   python -c "import matplotlib.pyplot, matplotlib; print(matplotlib.get_backend())"
+   ```
 
-conda env create -f environment.yml
-conda activate xy-plotter
+   It should print `qtagg`. If it prints `tkagg`, PyQt6 is missing. The app still starts, but in a plainer fallback window: the toolbar is at the bottom and the pane's divider can't be dragged.
 
-After environment.yml changes, update the environment with
-conda env update -f environment.yml
+With Anaconda or Miniconda you can use the environment file instead: `conda env create -f environment.yml`, then `conda activate xy-plotter`.
 
-Without conda:
+### Run a test
 
-python -m venv .venv
-.venv\Scripts\python -m pip install numpy matplotlib PyQt6 scipy pandas pyyaml nidaqmx
+```
+python main.py
+```
 
-Run
----
-With the environment active:
+1. The window opens with a generated serial number (`SN` plus the date and time). To type it in instead, set `auto_serial_number: false` in `apps/flowgrind/config.yaml`.
+2. Pick a test group in the dropdown: 3-Way Lap, All Sequence (4-way lap, no-load drift, pressure gain and leakage), or one test on its own.
+3. Press **Start**, or F8. Each test sweeps the spool, draws its curve and adds its result to the box on the plot.
+4. Close the window when the part is done. Closing it saves the run's raw curves.
 
-python main.py                  (or: python -m apps.flowgrind)
+The toolbar shows the DAQ status: green means ready, blue means a test is measuring, orange means offline (the app then replays recorded sweeps), and grey means standby. Hover over the status to see the details.
 
-The serial number is generated (set auto_serial_number: false in
-apps/flowgrind/config.yaml to type it in). Choose a test in the dropdown, then
-press Start (F8). The arrow button (<< / >>) unfolds and folds the pane at the right: Test
-Profile (the test chosen in the dropdown, or the one running) and Configuration
-(edit config.yaml; changes apply on the next start).
+### The side pane
 
-Results and dashboard
----------------------
-Each run (serial-number entry to window close) writes its raw curves to
-C:\_Data_Log\{P/N}_{S/N}_{YYYYMMDD_HHMMSS}.csv, and each finished test appends
-rows to C:\_Data_Log\results.csv under that file name (run_id): one row per
-measured value, with its limits, PASS/FAIL and whether the sweep was simulated.
-Set FLOW_GRIND_DATALOG_PATH to use another folder (e.g. while developing).
+The **<<** button at the top right opens a pane beside the graph; **>>** closes it. It has two tabs:
 
-python backfill.py [--log-dir DIR] [--dry-run]
+- **Test Profile** shows how the spool moves over time for the test chosen in the dropdown. While a test runs, a red line shows how far it has got.
+- **Configuration** is an editor for `apps/flowgrind/config.yaml`. **Save** checks the file first and refuses anything invalid. Changes apply the next time the app starts.
+
+Opening the pane widens the window so the graph keeps its size, and closing it gives that width back. The window can't be made smaller than its starting size.
+
+### Results and the dashboard
+
+Logs go to `C:\_Data_Log\`:
+
+- `{P/N}_{S/N}_{YYYYMMDD_HHMMSS}.csv` holds the raw curves of one run (one serial number), written when the window closes.
+- `results.csv` gets one row per measured value as each test finishes: value, limits, PASS/FAIL, and whether the sweep was simulated. If it's open in Excel, the rows wait and are written once it's closed.
+
+To send logs elsewhere, set the environment variable `FLOW_GRIND_DATALOG_PATH` to a folder.
+
+```
 python dashboard.py [--log-dir DIR] [--out FILE]
+python backfill.py [--log-dir DIR] [--test-stand NAME] [--dry-run]
+```
 
-dashboard.html is written to the log folder unless --out is given.
+- **dashboard.py** builds `dashboard.html` in the log folder (or at `--out`): yield, fails by test, trends and distributions against the limits, and each run's curves. It's a single file that works offline.
+- **backfill.py** adds results.csv rows for raw logs written before results were logged, recomputed with the same analysis. `--dry-run` lists what it would add.
+
+## For developers
+
+### Layout
+
+- `xyplotter/` is the framework. It knows nothing about any particular test:
+  - the live plot window
+  - `XYPlotter`, the parent class every application builds on
+  - the DAQ reader
+  - the logs
+  - the strict YAML config loader
+  - the side pane and its chart and config pages
+- `apps/flowgrind/` is the Flow Grind application:
+  - its `config.yaml` (every setting) and `config.py`
+  - the hardware interface
+  - the test analysis
+  - the results.csv rows
+  - the Test Profile chart
+  - backfill and the dashboard
+  - `sim/`, the recorded sweeps
+- `main.py`, `backfill.py` and `dashboard.py` at the top level start the Flow Grind versions. `python -m apps.flowgrind` works too. Run them from this folder.
+- `documents/` holds reference patents, articles, validation reports and the original program the app was refactored from.
+
+### Running without hardware
+
+Two settings under `hardware:` in `config.yaml`:
+
+- `simulate_sweeps: true` (the default) replays the recorded sweeps in `sim/` for every test. The DAQ is then used only for the live readings between tests.
+- `simulation: true` doesn't open the DAQ at all.
+
+If the DAQ can't be opened, the app replays the sim files anyway. The `nidaqmx` package must be installed even when fully simulated.
+
+### More
+
+[CLAUDE.md](CLAUDE.md) covers the details. It explains the configuration rules, the lifecycle and threading, how the side pane lines up with the graph, what adding a test takes, and which log formats must stay compatible.
