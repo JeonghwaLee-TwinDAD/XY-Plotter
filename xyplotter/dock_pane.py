@@ -5,11 +5,12 @@ The dock pane at the main window's right, beside the graph: one tab per page
 (e.g. a chart, the config editor), folded and unfolded by the plotter's arrow
 button.
 
-Unfolding widens the window by the pane's width, as far as the screen allows,
-so the graph keeps its size; folding gives the width back.  When the window is
-resized or maximized, graph and pane grow in proportion.  In Qt, pages line
-their content up with the main graph's plot area (Page.align), also while the
-window is resized (in Tk too).  The pane does not
+Unfolding widens the window by the pane's width, as far as its screen allows,
+so the graph keeps its size; folding takes the pane's width off again (when
+the window is maximized, once it is restored).  When the window is resized or
+maximized, graph and pane grow in proportion.  Pages line their content up with
+the main graph's plot area (Page.align), also while the window is resized.
+The pane does not
 block the main window: tests can run while it is open.  A folded pane keeps
 its pages, so unsaved edits are still there when it unfolds.  Qt is the normal
 backend; Tk is the fallback.
@@ -115,7 +116,7 @@ class _QtView:
         self._share = _SHARE
         self._pressed_width = 0                  # the dock's width when the divider was pressed
         self._fit_pending = False
-        self._grown = 0.0                        # part of the window's width added by unfolding
+        self._shrink_on_restore = 0              # px to take off when a maximized window is restored
         self._divider = window.style().pixelMetric(
             QtWidgets.QStyle.PixelMetric.PM_DockWidgetSeparatorExtent, None, window)
 
@@ -155,6 +156,11 @@ class _QtView:
                 if kind == QtCore.QEvent.Type.Resize:
                     view._align()
                     view._fit_soon()
+                elif kind == QtCore.QEvent.Type.WindowStateChange:
+                    QtCore.QTimer.singleShot(0, view._restored)
+                    # Again once the maximize or restore has settled: a
+                    # resizeDocks during it is sometimes lost.
+                    QtCore.QTimer.singleShot(150, view._fit)
                 # The window itself gets the mouse only on the divider.
                 elif kind == QtCore.QEvent.Type.MouseButtonPress:
                     view._pressed_width = view._dock.width()
@@ -238,25 +244,42 @@ class _QtView:
 
     def unfold(self) -> None:
         window = self._window
-        self._grown = 0.0
+        self._shrink_on_restore = 0
         if self._resizable():
             screen = window.screen().availableGeometry()
-            frame = window.frameGeometry()
-            border = frame.width() - window.width()
+            frame, client = window.frameGeometry(), window.geometry()
             x, width = _widened(frame.x(), frame.width(), screen.left(), screen.right() + 1,
                                 _beside(window.width(), self._share) + self._divider)
-            added = width - frame.width()
-            if added:
-                window.resize(width - border, window.height())
-                window.move(x, frame.y())
-                self._grown = added / (width - border)
+            if width > frame.width():
+                # Move and widen in one step: widened first, the window can
+                # hang past the screen's edge and Windows moves it to
+                # another screen.
+                window.setGeometry(x + client.x() - frame.x(), client.y(),
+                                   client.width() + width - frame.width(), client.height())
         self._dock.show()
         self._fit()
 
     def fold(self) -> None:
+        """Hide the pane and take its width off the window, so the graph
+        keeps its size; a maximized window loses it when it is restored."""
+        from matplotlib.backends.qt_compat import QtCore
+
+        pane = self._dock.width() + self._divider
         self._dock.hide()
-        if self._grown and self._resizable():
-            self._window.resize(round(self._window.width() * (1 - self._grown)), self._window.height())
+        if self._resizable():
+            # Once Qt has taken the pane out of the window's minimum size,
+            # which still holds it until the next layout pass.
+            width = self._window.width() - pane
+            QtCore.QTimer.singleShot(0, lambda: self._window.resize(width, self._window.height()))
+        else:
+            self._shrink_on_restore = pane
+
+    def _restored(self) -> None:
+        """The window left maximized: if the pane was folded meanwhile, the
+        restored size still has room for it, so take that off."""
+        if self._shrink_on_restore and self._resizable() and not self._dock.isVisible():
+            self._window.resize(self._window.width() - self._shrink_on_restore, self._window.height())
+            self._shrink_on_restore = 0
 
     def focus_graph(self) -> None:
         self._fig.canvas.setFocus()
@@ -274,7 +297,7 @@ class _TkView:
 
         root = self._root = window.winfo_toplevel()
         self._graph = fig.canvas.get_tk_widget()
-        self._grown = 0.0                        # part of the window's width added by unfolding
+        self._shrink_on_restore = 0              # px to take off when a zoomed window is restored
         self._guide_ax = guide_ax
         self._aligned = [page for page in pages if hasattr(page, "align")]
         self._align_pending = False
@@ -309,7 +332,17 @@ class _TkView:
         """The window was resized: give the pane its share of the width."""
         if event.widget is self._root:
             self._frame.configure(width=_pane_width(event.width, _SHARE))
+            if self._shrink_on_restore and self._resizable():
+                self._root.after_idle(self._restored)
         self._align_soon()
+
+    def _restored(self) -> None:
+        """The window left zoomed: if the pane was folded meanwhile, the
+        restored size still has room for it, so take that off."""
+        if self._shrink_on_restore and self._resizable() and not self._frame.winfo_ismapped():
+            w, h, x, y = self._geometry()
+            self._root.geometry(f"{max(1, w - self._shrink_on_restore)}x{h}+{x}+{y}")
+        self._shrink_on_restore = 0
 
     def _guide(self) -> Tuple[int, int]:
         """The main graph's plot area, (top, bottom) in the window's
@@ -334,12 +367,12 @@ class _TkView:
             page.align(self._guide)
 
     def unfold(self) -> None:
-        self._grown = 0.0
+        self._shrink_on_restore = 0
         if self._resizable():
             w, h, x, y = self._geometry()
-            new_x, new_w = _widened(x, w, 0, self._root.winfo_screenwidth(), _beside(w, _SHARE))
+            left, right = _tk_screen_span(self._root)
+            new_x, new_w = _widened(x, w, left, right, _beside(w, _SHARE))
             if new_w > w:
-                self._grown = (new_w - w) / new_w
                 self._root.geometry(f"{new_w}x{h}+{new_x}+{y}")
         self._frame.pack(side="right", fill="y", before=self._graph)
         self._set_min_width(PANE_WIDTH)
@@ -355,15 +388,44 @@ class _TkView:
             root.minsize(base[0] + pane, base[1])
 
     def fold(self) -> None:
+        """Hide the pane and take its width off the window, so the graph
+        keeps its size; a zoomed window loses it when it is restored."""
+        pane = self._frame.winfo_width()
+        self._set_min_width(0)                   # else the minimum keeps the pane's room
         # Resize first: the graph is then drawn once, at its final width.
-        if self._grown and self._resizable():
+        if self._resizable():
             w, h, x, y = self._geometry()
-            self._root.geometry(f"{round(w * (1 - self._grown))}x{h}+{x}+{y}")
+            self._root.geometry(f"{max(1, w - pane)}x{h}+{x}+{y}")
+        else:
+            self._shrink_on_restore = pane
         self._frame.pack_forget()
         self._set_min_width(0)
 
     def focus_graph(self) -> None:
         self._graph.focus_set()
+
+
+def _tk_screen_span(root) -> Tuple[int, int]:
+    """(left, right) of the work area of the monitor *root* is on.  Tk only
+    knows the primary screen, so on Windows ask the system."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class MonitorInfo(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                        ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+        user32 = ctypes.windll.user32
+        user32.MonitorFromWindow.restype = wintypes.HMONITOR
+        user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        hwnd = user32.GetParent(root.winfo_id()) or root.winfo_id()   # the frame, not Tk's client window
+        info = MonitorInfo(cbSize=ctypes.sizeof(MonitorInfo))
+        if user32.GetMonitorInfoW(user32.MonitorFromWindow(hwnd, 2), ctypes.byref(info)):
+            return info.rcWork.left, info.rcWork.right
+    except (AttributeError, OSError):            # not Windows
+        pass
+    return 0, root.winfo_screenwidth()
 
 
 def _close_figure(manager) -> None:
