@@ -317,20 +317,30 @@ def _qt_push_right(toolbar) -> None:
 
 
 def _add_qt_toolbar_label(toolbar, color: str = INK):
-    """Add a plain text label to a Qt toolbar (after anything added before
+    """Add a bold text label to a Qt toolbar (after anything added before
     it). Returns the QLabel."""
     from matplotlib.backends.qt_compat import QtWidgets
 
     label = QtWidgets.QLabel(toolbar)
-    label.setStyleSheet(f"color: {color};")
+    label.setStyleSheet(f"color: {color}; font-weight: bold;")
     label.setContentsMargins(0, 0, 14, 0)
     toolbar.addWidget(label)
     return label
 
 
+def _qt_toolbar_text(toolbar) -> str:
+    """Text color that reads clearly on the Qt toolbar: white when Windows'
+    dark theme makes it dark, else the usual ink."""
+    from matplotlib.backends.qt_compat import QtGui
+
+    background = toolbar.palette().color(QtGui.QPalette.ColorRole.Window)
+    return WHITE if background.lightness() < 128 else INK
+
+
 def _add_qt_status_lamp(toolbar, colors: Dict[str, str], initial: str) -> _LampSetter:
-    """Add a "● STATUS  detail" lamp to a Qt toolbar (after anything added
-    before it). Returns set_status(name, detail=""); unknown names show in GREY."""
+    """Add a "● STATUS" lamp to a Qt toolbar (after anything added before
+    it); the detail is its tooltip.  Returns set_status(name, detail="");
+    unknown names show in GREY."""
     from html import escape
     from matplotlib.backends.qt_compat import QtWidgets
 
@@ -338,17 +348,19 @@ def _add_qt_status_lamp(toolbar, colors: Dict[str, str], initial: str) -> _LampS
     label.setContentsMargins(0, 0, 8, 0)
     toolbar.addWidget(label)
     shown: List[Tuple[str, str]] = []
+    detail_color = _qt_toolbar_text(toolbar)
 
     def set_status(name: str, detail: str = "") -> None:
         if shown and shown[0] == (name, detail):
             return                                   # unchanged: don't touch the widget
         shown[:] = [(name, detail)]
         color = colors.get(name, GREY)
-        text = (f'<span style="color:{color}; font-size:13pt">&#9679;</span>&nbsp;'
-                f'<b style="color:{color}">{escape(name.upper())}</b>')
-        if detail:
-            text += f'&nbsp;&nbsp;<span style="color:{GREY}">{escape(detail)}</span>'
+        # The dot carries the state's color; the words are in the toolbar's
+        # clear text color (white on a dark toolbar).
+        text = (f'<span style="color:{color}; font-size:15pt">&#9679;</span>&nbsp;'
+                f'<b style="color:{detail_color}">{escape(name.upper())}</b>')
         label.setText(text)
+        label.setToolTip(detail)
 
     set_status(initial)
     return set_status
@@ -373,8 +385,8 @@ def _style_toolbar(toolbar) -> None:
 
 
 def _add_status_lamp(toolbar, colors: Dict[str, str], initial: str) -> _LampSetter:
-    """Pack a "● STATUS  detail" lamp at the Tk toolbar's right edge.
-    Returns set_status(name, detail=""); unknown names show in GREY."""
+    """Pack a "● STATUS" lamp at the Tk toolbar's right edge (the detail is
+    not shown).  Returns set_status(name, detail=""); unknown names show in GREY."""
     import tkinter as tk
 
     frame = tk.Frame(toolbar, background=PANEL)
@@ -384,8 +396,6 @@ def _add_status_lamp(toolbar, colors: Dict[str, str], initial: str) -> _LampSett
     dot.grid(row=0, column=0, padx=(0, 3))
     text = tk.Label(frame, font=("TkDefaultFont", 9, "bold"), background=PANEL)
     text.grid(row=0, column=1, sticky="w")
-    info = tk.Label(frame, font=("TkDefaultFont", 9), foreground=GREY, background=PANEL)
-    info.grid(row=0, column=2, padx=(6, 0), sticky="w")
     shown: List[Tuple[str, str]] = []
 
     def set_status(name: str, detail: str = "") -> None:
@@ -395,20 +405,19 @@ def _add_status_lamp(toolbar, colors: Dict[str, str], initial: str) -> _LampSett
         color = colors.get(name, GREY)
         dot.configure(foreground=color)
         text.configure(text=name.upper(), foreground=color)
-        info.configure(text=detail)
 
     set_status(initial)
     return set_status
 
 
 def _add_toolbar_label(toolbar, color: str = INK):
-    """Pack a plain text Label on the toolbar's right side (left of anything
+    """Pack a bold text Label on the toolbar's right side (left of anything
     packed there before it). Returns the Tk Label."""
     import tkinter as tk
 
     frame = tk.Frame(toolbar, background=PANEL)
     frame.pack(side=tk.RIGHT, padx=(0, 4))
-    label = tk.Label(frame, text="", font=("TkDefaultFont", 9, "normal"),
+    label = tk.Label(frame, text="", font=("TkDefaultFont", 9, "bold"),
                      foreground=color, background=PANEL)
     label.grid(row=0, column=0, padx=(0, 0), sticky="w")
     return label
@@ -645,7 +654,7 @@ class PlotWindow:
             self._set_daq_status = _add_status_lamp(self._toolbar, _LAMP_COLORS, initial="Standby")
         elif qt_toolbar is not None:
             _qt_push_right(qt_toolbar)
-            self._qt_timing_label = _add_qt_toolbar_label(qt_toolbar, color=GREY)
+            self._qt_timing_label = _add_qt_toolbar_label(qt_toolbar, color=_qt_toolbar_text(qt_toolbar))
             self._set_daq_status = _add_qt_status_lamp(qt_toolbar, _LAMP_COLORS, initial="Standby")
         else:
             self._set_daq_status = lambda _status, _detail="": None
@@ -715,7 +724,7 @@ class PlotWindow:
         # there is one (Tk or Qt); otherwise as figure text in the bottom-right corner.
         self.timing_text: _SettableText
         if self._toolbar is not None:
-            self.timing_text = _TkLabelText(_add_toolbar_label(self._toolbar, color=GREY))
+            self.timing_text = _TkLabelText(_add_toolbar_label(self._toolbar, color=INK))
             self.timing_text.set_text("Plot Loop: -- ms")
         elif self._qt_timing_label is not None:
             self.timing_text = _QtLabelText(self._qt_timing_label)
@@ -723,7 +732,7 @@ class PlotWindow:
         else:
             self.timing_text = self.fig.text(
                 0.998, 0.03, "Plot Loop: -- ms",
-                fontsize=8, family="monospace",
+                fontsize=8, family="monospace", fontweight="bold",
                 verticalalignment="bottom", horizontalalignment="right", color=GREY,
             )
 
